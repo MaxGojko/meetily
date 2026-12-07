@@ -4,6 +4,106 @@ This guide helps you build Meetily on Linux with **automatic GPU acceleration**.
 
 ---
 
+## Building this fork on Ubuntu
+
+This fork includes a one-command build for Ubuntu/Debian
+([`scripts/build-ubuntu.sh`](../scripts/build-ubuntu.sh)) and a GitHub Actions
+workflow that runs the same script. Neither needs signing keys or secrets.
+
+### One command (local build)
+
+From anywhere inside the repository clone:
+
+```bash
+scripts/build-ubuntu.sh --install-deps            # first run: installs missing apt packages + Rust toolchain
+scripts/build-ubuntu.sh --install-deps --install  # ...and installs the resulting .deb
+```
+
+The script checks the system packages, picks the acceleration backend, uses the
+pinned Rust toolchain (1.99.1, the same pin as upstream CI: Rust 1.100 breaks
+`tauri-build` 2.6.1 / `ort-sys` rc.10) without changing your default toolchain,
+uses pnpm 9.15.9, builds the `llama-helper` sidecar and the app, and prints the
+path of the `.deb` (under `target/release/bundle/deb/`) plus the install command
+(`sudo apt install ./target/release/bundle/deb/meetily_<version>_amd64.deb`).
+Without `--install-deps` it only checks and prints the `sudo apt install ...`
+line for anything missing.
+
+| Flag | Meaning |
+| --- | --- |
+| `--gpu=auto` (default) | CUDA if an NVIDIA GPU and the CUDA toolkit (`nvcc`) are present, otherwise Vulkan if `libvulkan-dev` + `glslc` are installed, otherwise CPU. The script says loudly when it falls back. |
+| `--gpu=cuda` / `vulkan` / `cpu` | Force a backend. Vulkan uses any GPU with a Vulkan driver, including NVIDIA's proprietary driver. |
+| `--bundles=deb` (default), `appimage`, `deb,appimage` | Which packages to build. |
+| `--install` | Install the `.deb` with `sudo apt install` after building. |
+| `--install-deps` | Install missing apt packages, the pinned Rust toolchain and, if needed, rustup. |
+| `--debug` | Debug profile (faster to compile, slower to run). |
+| `--portable` | Do not tune native code to this CPU (default in CI). Use it if you copy the package to another PC. |
+| `--dry-run` | Run the checks and print the build commands without building. |
+
+A release build takes a long time the first time (whisper.cpp, llama.cpp and the
+Rust app are compiled) and needs roughly 15-25 GB of disk. Re-runs reuse the
+cache in `target/`. The build downloads from crates.io, static.rust-lang.org,
+the npm registry, github.com (FFmpeg, AppImage tools), cdn.pyke.io (ONNX
+Runtime for Parakeet) and fonts.googleapis.com (Next.js fonts), so it needs
+internet access to those hosts.
+
+### NVIDIA GPUs (CUDA)
+
+`--gpu=cuda` (or `auto`) needs the CUDA toolkit; the NVIDIA driver alone is not
+enough. On Ubuntu 26.04 NVIDIA's own repository is the recommended source:
+
+```bash
+wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb && sudo apt update
+sudo apt install cuda-toolkit
+export PATH=/usr/local/cuda/bin:$PATH   # add to ~/.bashrc
+```
+
+(On 24.04, use `ubuntu2404` in the URL, or Ubuntu's `nvidia-cuda-toolkit`, which provides CUDA 12.0.)
+
+Notes, partly based on research rather than testing on 26.04:
+
+- Ubuntu 26.04's own `nvidia-cuda-toolkit` package provides CUDA 12.4. CUDA
+  releases before 12.9 are reported to fail with glibc 2.41+ (`cospi`/`sinpi`
+  "exception specification is incompatible"). The script warns about this
+  combination.
+- Each CUDA release supports only GCC up to a certain version (12.4-12.6: GCC 13;
+  12.8/12.9: GCC 14). If the default `g++` is too new and an older `g++-NN` is
+  installed, the script sets `CUDAHOSTCXX` / `CMAKE_CUDA_HOST_COMPILER`
+  automatically. Otherwise it tells you which `g++-NN` to install.
+- CUDA kernels are built for the GPU reported by `nvidia-smi` (an RTX 4070 Ti
+  reports compute capability 8.9, which gives `CMAKE_CUDA_ARCHITECTURES=89`). Export
+  `CMAKE_CUDA_ARCHITECTURES` yourself to override this.
+- A CUDA build links the CUDA runtime and cuBLAS libraries of the installed
+  toolkit, so keep the toolkit installed on the PC that runs the app.
+- If CUDA does not work out, `--gpu=vulkan` still runs on the NVIDIA GPU and only
+  needs `sudo apt install libvulkan-dev glslc`.
+
+### GitHub Actions alternative (no local toolchain)
+
+The workflow [`build-ubuntu-fork.yml`](../.github/workflows/build-ubuntu-fork.yml)
+builds `.deb` and AppImage packages on a GitHub-hosted `ubuntu-26.04` runner:
+
+1. On a fork, enable Actions once: open the **Actions** tab and confirm.
+2. Go to **Actions → Build Ubuntu packages (fork) → Run workflow**. Choose the
+   backend (default `vulkan`) and the packages.
+3. When the run finishes, download the artifact from the run page (it is kept for
+   14 days), unzip it, and run `sudo apt install ./meetily_<version>_amd64.deb`.
+
+Pushes to `main` that change app sources also start the workflow. Runners have no
+GPU and the result must run on other machines, so CI builds are "portable" (no
+host-CPU tuning) and default to Vulkan. A CUDA build from CI would depend on the
+runner's CUDA version and cannot be tested there, so build CUDA locally.
+Packages built on 26.04 do not install on older Ubuntu releases.
+
+### Updates
+
+The in-app updater still points at the upstream project's releases. If you accept
+an in-app update, it replaces this fork's build with upstream's (without this
+fork's changes). To update, pull the fork and re-run the script, or run the
+workflow again.
+
+---
+
 ## 🚀 Quick Start (Recommended for Beginners)
 
 If you're new to building on Linux, start here. These simple commands work for most users:

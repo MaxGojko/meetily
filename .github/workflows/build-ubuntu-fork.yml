@@ -1,0 +1,166 @@
+# Builds installable Ubuntu packages (.deb / AppImage) of this fork without any
+# secrets, signing keys or upstream infrastructure.
+#
+# One source of truth: all build logic lives in scripts/build-ubuntu.sh; this
+# workflow only prepares the runner, calls the script and uploads the result.
+#
+# How to use (fork owners): Actions tab -> "Build Ubuntu packages (fork)" ->
+# "Run workflow" -> pick options -> download the artifact from the run page.
+# GitHub disables Actions on new forks until you enable them once in the
+# Actions tab.
+name: Build Ubuntu packages (fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gpu:
+        # vulkan is the default for CI artifacts: it runs on any GPU with a Vulkan
+        # driver (including NVIDIA's proprietary driver) and has no build-machine
+        # dependency at runtime. A CUDA build links against the CUDA runtime/cuBLAS
+        # of the toolkit on the build machine, whose major version must then also be
+        # installed on the PC that runs it; GitHub runners also have no GPU, so a
+        # CUDA build can be compiled here but never tested. For CUDA, build locally
+        # with scripts/build-ubuntu.sh --gpu=cuda (recommended).
+        description: "Acceleration backend"
+        required: true
+        type: choice
+        options:
+          - vulkan
+          - cuda
+          - cpu
+        default: vulkan
+      bundles:
+        description: "Packages to build"
+        required: true
+        type: choice
+        options:
+          - deb,appimage
+          - deb
+          - appimage
+        default: deb,appimage
+  # Automatic build on every source push to main (superseded runs are cancelled, see
+  # `concurrency` below). To build manually only, delete this `push:` block (down to the
+  # paths list); "Run workflow" in the Actions tab keeps working.
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - "llama-helper/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build-ubuntu.sh"
+      - ".github/workflows/build-ubuntu-fork.yml"
+      - ".github/force-portable-ggml.cmake"
+      - ".github/verify-portable-ggml.cjs"
+      - "!**/*.md"
+
+permissions:
+  contents: read
+
+# A new push cancels the still-running build of the previous push to the same branch.
+# Keyed by event too, so a push never cancels a manually started (e.g. CUDA) build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Ubuntu 26.04 (${{ inputs.gpu || 'vulkan' }})
+    # Push builds only run in forks, never in the upstream repository.
+    if: github.event_name == 'workflow_dispatch' || github.repository != 'Zackriya-Solutions/meetily'
+    # Built on the same Ubuntu release the packages are meant for (26.04), so the
+    # .deb's glibc/webkit2gtk dependencies match exactly. Such a build will NOT
+    # run on older releases (glibc is forward- but not backward-compatible);
+    # change this to ubuntu-24.04 if you need one package for 24.04 and 26.04.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    env:
+      GPU: ${{ inputs.gpu || 'vulkan' }}
+      BUNDLES: ${{ inputs.bundles || 'deb,appimage' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 9.15.9
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install Rust 1.99.1
+        # Same pin as build-linux.yml (and scripts/build-ubuntu.sh): Rust 1.100's
+        # cargo moved build-script OUT_DIR one level deeper; tauri-build 2.6.1 and
+        # ort-sys 2.0.0-rc.10 assume the old depth.
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          prefix-key: fork-ubuntu-v1
+          key: ubuntu-26.04-${{ env.GPU }}
+
+      - name: Free disk space (CUDA)
+        if: env.GPU == 'cuda'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install CUDA toolkit (NVIDIA apt repository)
+        # Compile-only: there is no GPU on the runner. Untested best effort; the
+        # local script is the recommended way to get a CUDA build.
+        if: env.GPU == 'cuda'
+        run: |
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-toolkit
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=/usr/local/cuda" >> "$GITHUB_ENV"
+
+      - name: Build with scripts/build-ubuntu.sh
+        # CI=true makes the script non-interactive and enables --portable, so the
+        # native code is not tuned to the runner's CPU (no AVX-512 / -march=native).
+        run: scripts/build-ubuntu.sh --install-deps --gpu="$GPU" --bundles="$BUNDLES"
+
+      - name: Collect version
+        id: meta
+        run: |
+          VERSION=$(node -p "require('./frontend/src-tauri/tauri.conf.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: meetily-${{ steps.meta.outputs.version }}-ubuntu26.04-${{ env.GPU }}-${{ github.run_number }}
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          {
+            echo "### Meetily ${{ steps.meta.outputs.version }} for Ubuntu 26.04 (${GPU})"
+            echo
+            echo "Download the artifact above, unzip it, then:"
+            echo
+            echo '```'
+            echo 'sudo apt install ./meetily_*_amd64.deb'
+            echo '```'
+            echo
+            echo "Unsigned fork build. The in-app updater still points at upstream releases;"
+            echo "accepting an in-app update replaces this build with upstream's."
+          } >> "$GITHUB_STEP_SUMMARY"

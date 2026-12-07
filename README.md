@@ -147,7 +147,7 @@ Run it with `--help` to see all options.
 
 </details>
 
-To build from source, see [Building on Linux](docs/building_in_linux.md) or [General Build Instructions](docs/BUILDING.md).
+To build from source, see [Building on Linux](docs/building_in_linux.md) or [General Build Instructions](docs/BUILDING.md). This fork can be built on Ubuntu with one command, `scripts/build-ubuntu.sh --install-deps`, or with a GitHub Actions workflow; see [Building this fork on Ubuntu](docs/building_in_linux.md#building-this-fork-on-ubuntu).
 
 ## Key Features in Action
 
