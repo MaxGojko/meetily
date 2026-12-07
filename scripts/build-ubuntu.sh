@@ -629,6 +629,12 @@ fi
 CURRENT_STEP="build environment"
 step "Preparing build environment"
 setenv CARGO_TERM_COLOR "${CARGO_TERM_COLOR:-auto}"
+# whisper-rs-sys 0.11.1 generates its FFI bindings with bindgen 0.69, which
+# emits empty (opaque) structs with clang 21 (Ubuntu 26.04) and then whisper-rs
+# fails with "no field ... on type whisper_full_params". Use the bindings that
+# ship inside the crate instead; they were compared against bindings generated
+# with clang 18 and declare the same whisper/ggml types and functions.
+setenv WHISPER_DONT_GENERATE_BINDINGS 1
 # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4 (const
 # X509_NAME); the helper never uses HTTPS, so build it without OpenSSL (same as
 # the upstream workflows).
