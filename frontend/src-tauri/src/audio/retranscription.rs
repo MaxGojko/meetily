@@ -427,49 +427,30 @@ async fn run_retranscription<R: Runtime>(
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
 
-    // Wrap delete+insert+update in a transaction to prevent data loss
+    // Replace only the engine ('transcript') rows in one transaction; user notes and picture
+    // notes ('note' / 'image') survive untouched.
     let pool = app_state.db_manager.pool();
-    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
-    let mut tx = sqlx::Connection::begin(&mut *conn)
-        .await
-        .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
-
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
-
-    for segment in &segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
-    }
-
-    tx.commit().await
-        .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
+    let preserved_notes = replace_engine_transcripts(pool, &meeting_id, &segments).await?;
 
     info!(
-        "Updated {} transcripts for meeting {} in transaction",
+        "Updated {} transcripts for meeting {} in transaction ({} notes preserved)",
         segments.len(),
-        meeting_id
+        meeting_id,
+        preserved_notes.len()
     );
 
     // Write updated transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, &meeting_id, "saving", 90, "Writing transcript files...");
 
-    if let Err(e) = write_transcripts_json(&folder_path, &segments) {
+    // transcripts.json mirrors the meeting: new engine segments + preserved notes, in time order
+    let mut json_segments: Vec<crate::api::TranscriptSegment> =
+        segments.iter().cloned().chain(preserved_notes).collect();
+    json_segments.sort_by(|a, b| {
+        a.audio_start_time
+            .unwrap_or(0.0)
+            .total_cmp(&b.audio_start_time.unwrap_or(0.0))
+    });
+    if let Err(e) = write_transcripts_json(&folder_path, &json_segments) {
         warn!("Failed to write transcripts.json: {}", e);
     }
 
@@ -500,6 +481,77 @@ async fn run_retranscription<R: Runtime>(
 }
 
 /// Emit progress event
+/// Replace a meeting's engine transcript rows (`kind = 'transcript'`) with `segments` in one
+/// transaction. `note` and `image` rows are left untouched and returned (in recording order)
+/// so the caller can mirror them into transcripts.json.
+pub(crate) async fn replace_engine_transcripts(
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    segments: &[crate::api::TranscriptSegment],
+) -> Result<Vec<crate::api::TranscriptSegment>> {
+    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
+    let mut tx = sqlx::Connection::begin(&mut *conn)
+        .await
+        .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
+
+    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ? AND kind = ?")
+        .bind(meeting_id)
+        .bind(crate::notes::NOTE_KIND_TRANSCRIPT)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
+
+    for segment in segments {
+        sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, kind)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&segment.id)
+        .bind(meeting_id)
+        .bind(&segment.text)
+        .bind(&segment.timestamp)
+        .bind(segment.audio_start_time)
+        .bind(segment.audio_end_time)
+        .bind(segment.duration)
+        .bind(crate::notes::NOTE_KIND_TRANSCRIPT)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
+    }
+
+    let preserved = sqlx::query_as::<_, crate::database::models::Transcript>(&format!(
+        "SELECT * FROM transcripts WHERE meeting_id = ? AND kind != ? ORDER BY {}",
+        crate::database::repositories::meeting::TRANSCRIPT_ORDER_BY
+    ))
+    .bind(meeting_id)
+    .bind(crate::notes::NOTE_KIND_TRANSCRIPT)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| anyhow!("Failed to read preserved notes: {}", e))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
+
+    Ok(preserved
+        .into_iter()
+        .map(|t| {
+            crate::api::TranscriptSegment {
+                id: t.id,
+                text: t.transcript,
+                timestamp: t.timestamp,
+                audio_start_time: t.audio_start_time,
+                audio_end_time: t.audio_end_time,
+                duration: t.duration,
+                kind: t.kind,
+                image_file: t.image_file,
+                edited: t.edited,
+            }
+            .sanitize()
+        })
+        .collect())
+}
+
 fn emit_progress<R: Runtime>(
     app: &AppHandle<R>,
     meeting_id: &str,

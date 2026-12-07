@@ -21,6 +21,9 @@ fn main() {
     ffmpeg::ensure_ffmpeg_binary();
     onnxruntime::ensure_onnxruntime_runtime();
 
+    // sqlx::migrate! embeds ./migrations at compile time; rebuild when a migration is added.
+    println!("cargo:rerun-if-changed=migrations");
+
     tauri_build::build()
 }
 

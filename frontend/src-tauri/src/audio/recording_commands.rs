@@ -133,6 +133,20 @@ fn finalize_recording_start() {
 
 // Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
+
+/// Live notes (`notes::commands`): run `f` against the current recording manager, if any.
+/// `require_live` additionally requires an active or paused recording that is not being
+/// stopped. Takes the `RECORDING_MANAGER` lock: never call while already holding it.
+pub(crate) fn with_recording_manager<T>(
+    require_live: bool,
+    f: impl FnOnce(&RecordingManager) -> T,
+) -> Option<T> {
+    if require_live && !recording_live() {
+        return None;
+    }
+    let guard = RECORDING_MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(f)
+}
 static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
@@ -479,6 +493,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
 
+    // A new recording always starts with microphone and system unmuted.
+    reset_audio_mute_for_new_recording(&app);
+
     // Load recording preferences to get auto_save AND device preferences
     let (auto_save, preferred_mic_name, preferred_system_name) =
         match super::recording_preferences::load_recording_preferences(&app).await {
@@ -611,6 +628,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
                     confidence: update.confidence,
                     sequence_id: update.sequence_id,
+                    kind: crate::notes::NOTE_KIND_TRANSCRIPT.to_string(),
+                    image_file: None,
+                    edited: false,
                 };
 
                 // Save to recording manager
@@ -706,6 +726,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     app.emit("recording-starting", serde_json::json!({
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
+
+    // A new recording always starts with microphone and system unmuted.
+    reset_audio_mute_for_new_recording(&app);
 
     let prefs = super::recording_preferences::load_recording_preferences(&app).await
         .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
@@ -825,6 +848,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
                     display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
                     confidence: update.confidence,
                     sequence_id: update.sequence_id,
+                    kind: crate::notes::NOTE_KIND_TRANSCRIPT.to_string(),
+                    image_file: None,
+                    edited: false,
                 };
 
                 // Save to recording manager
@@ -1377,6 +1403,68 @@ pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
     } else {
         Err("No recording manager found".to_string())
     }
+}
+
+// ============================================================================
+// MICROPHONE / SYSTEM MUTE
+// ============================================================================
+
+use super::recording_state::AudioMuteState;
+
+/// Serialises flag change + `audio-mute-changed` emission so events reach the
+/// frontend in the same order as the changes (never taken on the audio path).
+static MUTE_EVENT_LOCK: Mutex<()> = Mutex::new(());
+
+fn emit_audio_mute_changed<R: Runtime>(app: &AppHandle<R>, state: AudioMuteState) {
+    if let Err(e) = app.emit("audio-mute-changed", state) {
+        warn!("Failed to emit audio-mute-changed: {}", e);
+    }
+}
+
+fn set_source_muted_and_notify<R: Runtime>(
+    app: &AppHandle<R>,
+    device_type: super::recording_state::DeviceType,
+    muted: bool,
+) -> AudioMuteState {
+    let _order = MUTE_EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (state, changed) = super::recording_state::set_source_muted(&device_type, muted);
+    if changed {
+        let role = match device_type {
+            super::recording_state::DeviceType::Microphone => "Microphone",
+            super::recording_state::DeviceType::System => "System audio",
+        };
+        info!("{} {}", role, if muted { "muted" } else { "unmuted" });
+        emit_audio_mute_changed(app, state);
+    }
+    state
+}
+
+/// Reset microphone and system mute to unmuted for a new recording and notify
+/// the frontend. Called by both start paths before capture begins.
+fn reset_audio_mute_for_new_recording<R: Runtime>(app: &AppHandle<R>) {
+    let _order = MUTE_EVENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = super::recording_state::reset_audio_mute();
+    emit_audio_mute_changed(app, state);
+}
+
+/// Mute or un-mute the microphone. While muted the microphone contributes
+/// silence to both the saved recording and transcription. Works with or
+/// without an active recording; the flag is reset when a recording starts.
+#[tauri::command]
+pub async fn set_microphone_muted<R: Runtime>(app: AppHandle<R>, muted: bool) -> Result<AudioMuteState, String> {
+    Ok(set_source_muted_and_notify(&app, super::recording_state::DeviceType::Microphone, muted))
+}
+
+/// Mute or un-mute system audio (see `set_microphone_muted`).
+#[tauri::command]
+pub async fn set_system_audio_muted<R: Runtime>(app: AppHandle<R>, muted: bool) -> Result<AudioMuteState, String> {
+    Ok(set_source_muted_and_notify(&app, super::recording_state::DeviceType::System, muted))
+}
+
+/// Current microphone / system mute state.
+#[tauri::command]
+pub async fn get_audio_mute_state() -> Result<AudioMuteState, String> {
+    Ok(super::recording_state::audio_mute_state())
 }
 
 /// Check if recording is currently paused

@@ -44,6 +44,7 @@ pub mod console_utils;
 pub mod database;
 pub mod doodle;
 pub mod notifications;
+pub mod notes;
 pub mod ollama;
 pub mod onboarding;
 pub mod openai;
@@ -813,10 +814,19 @@ pub fn run() {
             audio::recording_commands::resume_recording,
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
+            // Microphone / system mute commands
+            audio::recording_commands::set_microphone_muted,
+            audio::recording_commands::set_system_audio_muted,
+            audio::recording_commands::get_audio_mute_state,
             audio::recording_commands::get_meeting_folder_path,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
             audio::recording_commands::get_recording_meeting_name,
+            // Live notes (typed notes, clipboard picture notes, edit/delete mirror)
+            notes::commands::note_add_text,
+            notes::commands::note_add_from_clipboard,
+            notes::commands::note_update_text,
+            notes::commands::note_delete,
             // Playback device detection (Bluetooth warning)
             audio::recording_commands::get_active_audio_output,
             // Audio recovery commands (for transcript recovery feature)

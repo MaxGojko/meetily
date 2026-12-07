@@ -809,6 +809,18 @@ impl AudioCapture {
             }
         }
 
+        // MUTE (microphone / system): replace this source's samples with silence AFTER
+        // resampling and enhancement, not at the input. The persistent resampler,
+        // high-pass filter, RNNoise and EBU R128 normalizer keep seeing the real signal,
+        // so their state stays continuous: no filter tail of pre-mute audio leaking out
+        // after the toggle, no normalizer gain drifting over a long silence and pumping
+        // on un-mute. The chunk keeps its length and timestamp, so the mixer timeline,
+        // alignment with the other source and shutdown flush are unchanged; both the
+        // mixed recording and the VAD/transcription path receive exact zeros.
+        if super::recording_state::is_source_muted(&self.device_type) {
+            mono_data.fill(0.0);
+        }
+
         // Create audio chunk with stream-specific timestamp (get ID first for logging)
         let chunk_id = self.chunk_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -1400,6 +1412,95 @@ impl Default for AudioPipelineManager {
         Self::new()
     }
 }
+#[cfg(test)]
+mod mute_tests {
+    use super::*;
+    use super::super::recording_state::{reset_audio_mute, set_source_muted, MUTE_TEST_LOCK};
+
+    fn capture(state: &Arc<RecordingState>, role: DeviceType) -> AudioCapture {
+        let device = Arc::new(AudioDevice::new("test".into(), super::super::devices::DeviceType::Input));
+        AudioCapture::new(device, state.clone(), 48000, 1, role, None)
+    }
+
+    fn tone(len: usize, offset: usize) -> Vec<f32> {
+        (offset..offset + len).map(|n| 0.5 * (n as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48000.0).sin()).collect()
+    }
+
+    #[test]
+    fn muted_source_yields_silence_and_unmute_resumes_without_touching_the_other_source() {
+        let _guard = MUTE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_audio_mute();
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        state.set_audio_sender(sender);
+        let microphone = capture(&state, DeviceType::Microphone);
+        let system = capture(&state, DeviceType::System);
+
+        // Warm the microphone DSP chain, then mute the microphone only.
+        microphone.process_audio_data(&tone(4800, 0));
+        receiver.try_recv().unwrap();
+        set_source_muted(&DeviceType::Microphone, true);
+        microphone.process_audio_data(&tone(4800, 4800));
+        system.process_audio_data(&[0.25; 4800]);
+        let muted = receiver.try_recv().unwrap();
+        let other = receiver.try_recv().unwrap();
+        assert_eq!(muted.device_type, DeviceType::Microphone);
+        assert_eq!(muted.data.len(), 4800, "muting keeps the timeline");
+        assert!(muted.data.iter().all(|&s| s == 0.0));
+        assert_eq!(other.device_type, DeviceType::System);
+        assert_eq!(other.data, vec![0.25; 4800]);
+
+        // Mute system as well, then un-mute the microphone: it resumes immediately.
+        set_source_muted(&DeviceType::System, true);
+        set_source_muted(&DeviceType::Microphone, false);
+        microphone.process_audio_data(&tone(4800, 9600));
+        system.process_audio_data(&[0.25; 4800]);
+        let resumed = receiver.try_recv().unwrap();
+        let system_muted = receiver.try_recv().unwrap();
+        assert!(resumed.data.iter().all(|s| s.is_finite()));
+        assert!(resumed.data.iter().any(|&s| s.abs() > 1e-3), "microphone audio resumes after un-mute");
+        assert!(system_muted.data.iter().all(|&s| s == 0.0));
+        assert_eq!(system_muted.data.len(), 4800);
+        #[cfg(target_os = "linux")]
+        assert!((system_muted.timestamp - other.timestamp - 0.1).abs() < 1e-9, "muted chunks keep sample spacing");
+
+        reset_audio_mute();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn muted_microphone_leaves_only_system_audio_in_the_mix() {
+        let _guard = MUTE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_audio_mute();
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        state.set_audio_sender(sender);
+        let microphone = capture(&state, DeviceType::Microphone);
+        let system = capture(&state, DeviceType::System);
+        set_source_muted(&DeviceType::Microphone, true);
+        for block in 0..10 {
+            let at = block as f64 * 4800.0 / 48000.0;
+            microphone.process_audio_data_at(&tone(4800, block * 4800), at);
+            system.process_audio_data_at(&[0.25; 4800], at);
+        }
+        reset_audio_mute();
+
+        let mut ring = AudioMixerRingBuffer::new(48000);
+        let mut mixer = ProfessionalAudioMixer::new(48000);
+        while let Ok(chunk) = receiver.try_recv() {
+            ring.add_samples_at(chunk.device_type, chunk.data, (chunk.timestamp * 48000.0).round() as u64);
+        }
+        let mut mixed = Vec::new();
+        while let Some((mic, sys)) = ring.extract_aligned(true) {
+            assert!(mic.iter().all(|&s| s == 0.0));
+            mixed.extend(mixer.mix_window(&mic, &sys));
+        }
+        assert_eq!(mixed, vec![0.25; 48000]);
+    }
+}
+
 #[cfg(test)]
 mod policy_tests {
     use super::*;

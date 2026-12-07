@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 use anyhow::Result;
@@ -22,6 +23,33 @@ pub struct TranscriptSegment {
     pub display_time: String,   // Formatted time for display like "[02:15]"
     pub confidence: f32,
     pub sequence_id: u64,
+    /// Live notes: 'transcript' | 'note' | 'image'. Defaulted so transcripts.json files
+    /// written before this field existed still parse.
+    #[serde(default = "default_segment_kind")]
+    pub kind: String,
+    /// Bare file name inside `<app_data_dir>/note_images/` (image notes only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_file: Option<String>,
+    /// The user edited the text (`note_update_text`): readers show it verbatim. Serialised
+    /// only when true; missing in older files ⇒ false.
+    #[serde(default, skip_serializing_if = "crate::notes::is_false")]
+    pub edited: bool,
+}
+
+fn default_segment_kind() -> String {
+    crate::notes::NOTE_KIND_TRANSCRIPT.to_string()
+}
+
+/// User edits/deletions of live segments, so a later engine upsert with the same
+/// `sequence_id` can neither overwrite an edited text nor resurrect a deleted segment.
+/// Kept in memory only (not serialised into transcripts.json): the file stores the
+/// resulting segments, which is all its readers need.
+#[derive(Debug, Default)]
+struct SegmentMarks {
+    /// sequence_id -> text set by the user (also applied if the engine segment arrives later)
+    edited: HashMap<u64, String>,
+    /// sequence_ids deleted by the user
+    deleted: HashSet<u64>,
 }
 
 /// Meeting metadata structure
@@ -53,6 +81,8 @@ pub struct RecordingSaver {
     meeting_name: Option<String>,
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
+    /// Lock order: always `transcript_segments` first, then `segment_marks`.
+    segment_marks: Arc<Mutex<SegmentMarks>>,
     is_saving: Arc<Mutex<bool>>,
 }
 
@@ -64,6 +94,7 @@ impl RecordingSaver {
             meeting_name: None,
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
+            segment_marks: Arc::new(Mutex::new(SegmentMarks::default())),
             is_saving: Arc::new(Mutex::new(false)),
         }
     }
@@ -90,28 +121,128 @@ impl RecordingSaver {
     }
 
     /// Add or update a structured transcript segment (upserts based on sequence_id)
-    /// Also saves incrementally to disk
+    /// Also saves incrementally to disk.
+    ///
+    /// Segments deleted by the user are ignored, and a user-edited text always wins over the
+    /// engine's text for the same `sequence_id`.
     pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            // Check if segment with same sequence_id exists (update it)
-            if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
-                *existing = segment.clone();
-                info!("Updated transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            } else {
-                // New segment, add it
-                segments.push(segment.clone());
-                info!("Added new transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            }
-        } else {
+        if self.upsert_segment(segment) {
+            self.persist_transcripts();
+        }
+    }
+
+    /// Upsert into the in-memory list; returns true if the list changed.
+    fn upsert_segment(&self, mut segment: TranscriptSegment) -> bool {
+        let Ok(mut segments) = self.transcript_segments.lock() else {
             error!("Failed to lock transcript segments for adding segment {}", segment.id);
+            return false;
+        };
+        if let Ok(marks) = self.segment_marks.lock() {
+            if marks.deleted.contains(&segment.sequence_id) {
+                info!("Ignoring transcript segment seq {} (deleted by the user)", segment.sequence_id);
+                return false;
+            }
+            if let Some(text) = marks.edited.get(&segment.sequence_id) {
+                segment.text = text.clone();
+                segment.edited = true;
+            }
         }
 
-        // NEW: Save incrementally to disk
+        // Check if segment with same sequence_id exists (update it)
+        let seq = segment.sequence_id;
+        if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == seq) {
+            let moved = existing.audio_start_time != segment.audio_start_time;
+            *existing = segment;
+            if moved {
+                sort_segments(&mut segments);
+            }
+            info!("Updated transcript segment (seq: {}) - total segments: {}",
+                  seq, segments.len());
+        } else {
+            insert_sorted(&mut segments, segment);
+            info!("Added new transcript segment (seq: {}) - total segments: {}",
+                  seq, segments.len());
+        }
+        true
+    }
+
+    /// Register a user note (kind `note` / `image`) in the segment list and persist it.
+    pub fn add_note_segment(&self, segment: TranscriptSegment) {
+        // Same path as engine segments: the note's sequence_id is unique, so this inserts.
+        self.add_transcript_segment(segment);
+    }
+
+    /// Set a segment's text on behalf of the user and remember the edit, so a later engine
+    /// upsert with the same `sequence_id` keeps this text. Returns true if a segment with that
+    /// id was present (the edit is remembered either way, in case the engine segment arrives
+    /// after the edit).
+    pub fn update_segment_text(&self, sequence_id: u64, text: String) -> bool {
+        let found = {
+            let Ok(mut segments) = self.transcript_segments.lock() else {
+                error!("Failed to lock transcript segments for update");
+                return false;
+            };
+            let Ok(mut marks) = self.segment_marks.lock() else {
+                error!("Failed to lock segment marks for update");
+                return false;
+            };
+            if marks.deleted.contains(&sequence_id) {
+                return false;
+            }
+            marks.edited.insert(sequence_id, text.clone());
+            match segments.iter_mut().find(|s| s.sequence_id == sequence_id) {
+                Some(existing) => {
+                    existing.text = text;
+                    existing.edited = true;
+                    true
+                }
+                None => false,
+            }
+        };
+        if found {
+            self.persist_transcripts();
+        }
+        found
+    }
+
+    /// Remove a segment on behalf of the user and tombstone its id, so a later engine upsert
+    /// cannot resurrect it. Returns the removed segment, if it was present.
+    pub fn delete_segment(&self, sequence_id: u64) -> Option<TranscriptSegment> {
+        let removed = {
+            let Ok(mut segments) = self.transcript_segments.lock() else {
+                error!("Failed to lock transcript segments for delete");
+                return None;
+            };
+            if let Ok(mut marks) = self.segment_marks.lock() {
+                marks.deleted.insert(sequence_id);
+                marks.edited.remove(&sequence_id);
+            }
+            segments
+                .iter()
+                .position(|s| s.sequence_id == sequence_id)
+                .map(|index| segments.remove(index))
+        };
+        if removed.is_some() {
+            self.persist_transcripts();
+        }
+        removed
+    }
+
+    /// Write transcripts.json if a meeting folder exists (incremental save)
+    fn persist_transcripts(&self) {
         if let Some(folder) = &self.meeting_folder {
             if let Err(_) = self.write_transcripts_json(folder) {
                 warn!("Failed to write incremental transcript update");
+            }
+        }
+    }
+
+    /// Clear the segment list and the edit/delete bookkeeping (end of a recording)
+    fn clear_segments(&self) {
+        if let Ok(mut segments) = self.transcript_segments.lock() {
+            segments.clear();
+            if let Ok(mut marks) = self.segment_marks.lock() {
+                *marks = SegmentMarks::default();
             }
         }
     }
@@ -127,6 +258,9 @@ impl RecordingSaver {
             display_time: "[00:00]".to_string(),
             confidence: 1.0,
             sequence_id: 0,
+            kind: default_segment_kind(),
+            image_file: None,
+            edited: false,
         };
         self.add_transcript_segment(segment);
     }
@@ -443,10 +577,8 @@ impl RecordingSaver {
             warn!("Failed to emit recording-saved event: {}", e);
         }
 
-        // Clean up transcript segments
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            segments.clear();
-        }
+        // Clean up transcript segments (and the edit/delete bookkeeping)
+        self.clear_segments();
 
         Ok(Some(final_audio_path.to_string_lossy().to_string()))
     }
@@ -471,8 +603,164 @@ impl RecordingSaver {
     }
 }
 
+/// Keep segments in recording order: by `audio_start_time`, stable (ties keep arrival order).
+fn sort_segments(segments: &mut [TranscriptSegment]) {
+    segments.sort_by(|a, b| a.audio_start_time.total_cmp(&b.audio_start_time));
+}
+
+/// Insert after every segment that starts at or before `segment` (O(log n) search; engine
+/// segments normally arrive in order and are appended).
+fn insert_sorted(segments: &mut Vec<TranscriptSegment>, segment: TranscriptSegment) {
+    let index = segments.partition_point(|s| s.audio_start_time <= segment.audio_start_time);
+    segments.insert(index, segment);
+}
+
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod live_notes_tests {
+    use super::*;
+
+    fn engine(seq: u64, start: f64, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            id: format!("seg_{seq}"),
+            text: text.to_string(),
+            audio_start_time: start,
+            audio_end_time: start + 1.0,
+            duration: 1.0,
+            display_time: "10:00:00".to_string(),
+            confidence: 0.9,
+            sequence_id: seq,
+            kind: "transcript".to_string(),
+            image_file: None,
+            edited: false,
+        }
+    }
+
+    fn note(seq: u64, start: f64, kind: &str, image: Option<&str>) -> TranscriptSegment {
+        TranscriptSegment {
+            id: format!("note-{seq}"),
+            kind: kind.to_string(),
+            image_file: image.map(str::to_string),
+            duration: 0.0,
+            audio_end_time: start,
+            confidence: 1.0,
+            ..engine(seq, start, "")
+        }
+    }
+
+    fn saver_with_folder() -> (RecordingSaver, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.meeting_folder = Some(dir.path().to_path_buf());
+        (saver, dir)
+    }
+
+    fn file_segments(dir: &tempfile::TempDir) -> Vec<TranscriptSegment> {
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("transcripts.json")).unwrap()).unwrap();
+        serde_json::from_value(json["segments"].clone()).unwrap()
+    }
+
+    fn seqs(segments: &[TranscriptSegment]) -> Vec<u64> {
+        segments.iter().map(|s| s.sequence_id).collect()
+    }
+
+    #[test]
+    fn notes_are_inserted_in_time_order_and_persisted() {
+        let (saver, dir) = saver_with_folder();
+        saver.add_transcript_segment(engine(0, 0.0, "a"));
+        saver.add_transcript_segment(engine(1, 5.0, "b"));
+        saver.add_note_segment(note(100, 3.0, "note", None));
+        saver.add_note_segment(note(101, 5.0, "image", Some("p.png"))); // tie: after engine 1
+        saver.add_transcript_segment(engine(2, 7.0, "c"));
+        assert_eq!(seqs(&saver.get_transcript_segments()), vec![0, 100, 1, 101, 2]);
+
+        let on_disk = file_segments(&dir);
+        assert_eq!(seqs(&on_disk), vec![0, 100, 1, 101, 2]);
+        assert_eq!(on_disk[3].kind, "image");
+        assert_eq!(on_disk[3].image_file.as_deref(), Some("p.png"));
+    }
+
+    #[test]
+    fn edited_text_survives_engine_upserts() {
+        let (saver, dir) = saver_with_folder();
+        saver.add_transcript_segment(engine(3, 1.0, "partial"));
+        assert!(saver.update_segment_text(3, "user text".into()));
+        saver.add_transcript_segment(engine(3, 1.0, "final engine text"));
+        let segs = saver.get_transcript_segments();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "user text");
+        assert!(segs[0].edited, "user-edited segments are flagged");
+        assert_eq!(file_segments(&dir)[0].text, "user text");
+        assert!(file_segments(&dir)[0].edited);
+
+        // Edit before the engine segment reached the saver
+        assert!(!saver.update_segment_text(4, "early edit".into()));
+        saver.add_transcript_segment(engine(4, 2.0, "engine"));
+        assert_eq!(saver.get_transcript_segments()[1].text, "early edit");
+        assert!(saver.get_transcript_segments()[1].edited);
+
+        // Unknown id: no panic, nothing added
+        assert!(!saver.update_segment_text(999, "x".into()));
+        assert_eq!(saver.get_transcript_segments().len(), 2);
+    }
+
+    #[test]
+    fn deleted_segments_are_not_resurrected() {
+        let (saver, dir) = saver_with_folder();
+        saver.add_transcript_segment(engine(5, 1.0, "a"));
+        saver.add_note_segment(note(6, 2.0, "image", Some("q.png")));
+        let removed = saver.delete_segment(6).unwrap();
+        assert_eq!(removed.image_file.as_deref(), Some("q.png"));
+        assert!(saver.delete_segment(5).is_some());
+        assert!(saver.delete_segment(5).is_none());
+        saver.add_transcript_segment(engine(5, 1.0, "a again"));
+        assert!(saver.get_transcript_segments().is_empty());
+        assert!(file_segments(&dir).is_empty());
+        // Edits of deleted ids are ignored
+        assert!(!saver.update_segment_text(5, "x".into()));
+        saver.add_transcript_segment(engine(7, 3.0, "new"));
+        assert_eq!(seqs(&saver.get_transcript_segments()), vec![7]);
+    }
+
+    #[test]
+    fn clearing_resets_bookkeeping() {
+        let saver = RecordingSaver::new(); // no folder: nothing written, still works
+        saver.add_transcript_segment(engine(1, 1.0, "a"));
+        saver.update_segment_text(1, "edited".into());
+        saver.delete_segment(2);
+        saver.clear_segments();
+        assert!(saver.get_transcript_segments().is_empty());
+        saver.add_transcript_segment(engine(1, 1.0, "fresh"));
+        saver.add_transcript_segment(engine(2, 2.0, "back"));
+        let segs = saver.get_transcript_segments();
+        assert_eq!(segs[0].text, "fresh");
+        assert!(!segs[0].edited, "edit marks are cleared with the segments");
+        assert_eq!(segs.len(), 2);
+    }
+
+    #[test]
+    fn old_transcripts_json_segments_still_parse() {
+        let old = serde_json::json!({
+            "id": "seg_1", "text": "hello", "audio_start_time": 1.0, "audio_end_time": 2.0,
+            "duration": 1.0, "display_time": "10:00:00", "confidence": 0.8, "sequence_id": 1
+        });
+        let seg: TranscriptSegment = serde_json::from_value(old).unwrap();
+        assert_eq!(seg.kind, "transcript");
+        assert_eq!(seg.image_file, None);
+        assert!(!seg.edited);
+
+        // Serialised form: kind always, image_file / edited only when set
+        let v = serde_json::to_value(&seg).unwrap();
+        assert_eq!(v["kind"], "transcript");
+        assert!(v.get("image_file").is_none());
+        assert!(v.get("edited").is_none());
+        let v = serde_json::to_value(TranscriptSegment { edited: true, ..seg }).unwrap();
+        assert_eq!(v["edited"], true);
     }
 }

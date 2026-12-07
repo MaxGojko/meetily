@@ -33,7 +33,8 @@
             "assetProtocol": {
                 "enable": true,
                 "scope": [
-                    "$APPDATA/doodle/*"
+                    "$APPDATA/doodle/*",
+                    "$APPDATA/note_images/*"
                 ]
             },
             "capabilities": [

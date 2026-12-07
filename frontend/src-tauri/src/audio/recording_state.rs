@@ -89,6 +89,63 @@ impl AudioError {
     }
 }
 
+/// Microphone / system mute flags (see `AudioMuteState`).
+///
+/// Process-global rather than per-`RecordingState`: a fresh `RecordingState`
+/// is created for every recording, while the mute commands must also work when
+/// no recording is active. The capture path reads these with relaxed atomic
+/// loads (no locks in audio callbacks). They are reset to unmuted when a new
+/// recording starts (`reset_audio_mute`).
+static MICROPHONE_MUTED: AtomicBool = AtomicBool::new(false);
+static SYSTEM_MUTED: AtomicBool = AtomicBool::new(false);
+
+/// Mute state of both audio sources, as sent to the frontend
+/// (`audio-mute-changed` event and the mute commands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct AudioMuteState {
+    pub microphone_muted: bool,
+    pub system_muted: bool,
+}
+
+fn mute_flag(device_type: &DeviceType) -> &'static AtomicBool {
+    match device_type {
+        DeviceType::Microphone => &MICROPHONE_MUTED,
+        DeviceType::System => &SYSTEM_MUTED,
+    }
+}
+
+/// Whether the given source is currently muted (hot path: one atomic load).
+#[inline]
+pub fn is_source_muted(device_type: &DeviceType) -> bool {
+    mute_flag(device_type).load(Ordering::Relaxed)
+}
+
+/// Current mute state of both sources.
+pub fn audio_mute_state() -> AudioMuteState {
+    AudioMuteState {
+        microphone_muted: MICROPHONE_MUTED.load(Ordering::SeqCst),
+        system_muted: SYSTEM_MUTED.load(Ordering::SeqCst),
+    }
+}
+
+/// Set the mute flag of one source. Returns the resulting state and whether
+/// the flag actually changed.
+pub fn set_source_muted(device_type: &DeviceType, muted: bool) -> (AudioMuteState, bool) {
+    let previous = mute_flag(device_type).swap(muted, Ordering::SeqCst);
+    (audio_mute_state(), previous != muted)
+}
+
+/// Reset both sources to unmuted (called when a new recording starts).
+pub fn reset_audio_mute() -> AudioMuteState {
+    MICROPHONE_MUTED.store(false, Ordering::SeqCst);
+    SYSTEM_MUTED.store(false, Ordering::SeqCst);
+    audio_mute_state()
+}
+
+/// Serialises tests that touch the process-global mute flags.
+#[cfg(test)]
+pub(crate) static MUTE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Recording statistics
 #[derive(Debug, Default)]
 pub struct RecordingStats {
@@ -529,5 +586,42 @@ mod linux_capture_error_tests {
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+}
+#[cfg(test)]
+mod audio_mute_tests {
+    use super::*;
+
+    #[test]
+    fn mute_flags_are_independent_and_reset_to_unmuted() {
+        let _guard = MUTE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_audio_mute();
+        assert_eq!(audio_mute_state(), AudioMuteState::default());
+
+        let (state, changed) = set_source_muted(&DeviceType::Microphone, true);
+        assert!(changed);
+        assert_eq!(state, AudioMuteState { microphone_muted: true, system_muted: false });
+        assert!(is_source_muted(&DeviceType::Microphone));
+        assert!(!is_source_muted(&DeviceType::System));
+
+        let (_, changed) = set_source_muted(&DeviceType::Microphone, true);
+        assert!(!changed, "setting the same value is not a change");
+
+        let (state, changed) = set_source_muted(&DeviceType::System, true);
+        assert!(changed);
+        assert_eq!(state, AudioMuteState { microphone_muted: true, system_muted: true });
+
+        let (state, _) = set_source_muted(&DeviceType::Microphone, false);
+        assert_eq!(state, AudioMuteState { microphone_muted: false, system_muted: true });
+
+        assert_eq!(reset_audio_mute(), AudioMuteState::default());
+        assert!(!is_source_muted(&DeviceType::Microphone));
+        assert!(!is_source_muted(&DeviceType::System));
+    }
+
+    #[test]
+    fn mute_state_serialises_with_contract_field_names() {
+        let json = serde_json::to_value(AudioMuteState { microphone_muted: true, system_muted: false }).unwrap();
+        assert_eq!(json, serde_json::json!({ "microphone_muted": true, "system_muted": false }));
     }
 }

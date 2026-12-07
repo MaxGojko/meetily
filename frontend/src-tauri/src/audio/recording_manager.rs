@@ -547,6 +547,21 @@ impl RecordingManager {
         self.recording_saver.add_transcript_segment(segment);
     }
 
+    /// Live notes: register a user note (kind `note` / `image`) in the saver's segment list
+    pub fn add_note_segment(&self, segment: super::recording_saver::TranscriptSegment) {
+        self.recording_saver.add_note_segment(segment);
+    }
+
+    /// Live notes: user edit of a segment's text (never overwritten by later engine output)
+    pub fn update_segment_text(&self, sequence_id: u64, text: String) -> bool {
+        self.recording_saver.update_segment_text(sequence_id, text)
+    }
+
+    /// Live notes: user deletion of a segment (tombstoned against engine re-insertion)
+    pub fn delete_segment(&self, sequence_id: u64) -> Option<super::recording_saver::TranscriptSegment> {
+        self.recording_saver.delete_segment(sequence_id)
+    }
+
     /// Add a transcript chunk to be saved later (legacy method)
     pub fn add_transcript_chunk(&self, text: String) {
         self.recording_saver.add_transcript_chunk(text);

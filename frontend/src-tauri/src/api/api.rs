@@ -138,6 +138,35 @@ pub struct MeetingTranscript {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Live notes: 'transcript' | 'note' | 'image' (always present)
+    pub kind: String,
+    /// Bare file name inside `<app_data_dir>/note_images/` (image rows only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_file: Option<String>,
+    /// The user edited the text (display verbatim); serialised only when true
+    #[serde(default, skip_serializing_if = "crate::notes::is_false")]
+    pub edited: bool,
+}
+
+impl From<crate::database::models::Transcript> for MeetingTranscript {
+    fn from(t: crate::database::models::Transcript) -> Self {
+        let kind = crate::notes::normalize_kind(t.kind.as_deref()).to_string();
+        // Never hand out a name that could escape the note_images directory
+        let image_file = t
+            .image_file
+            .filter(|f| crate::notes::images::is_valid_image_file_name(f));
+        MeetingTranscript {
+            id: t.id,
+            text: t.transcript,
+            timestamp: t.timestamp,
+            audio_start_time: t.audio_start_time,
+            audio_end_time: t.audio_end_time,
+            duration: t.duration,
+            kind,
+            image_file,
+            edited: t.edited,
+        }
+    }
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -177,7 +206,7 @@ pub struct SaveTranscriptRequest {
     pub transcripts: Vec<TranscriptSegment>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptSegment {
     pub id: String,
     pub text: String,
@@ -189,6 +218,44 @@ pub struct TranscriptSegment {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Live notes: 'transcript' | 'note' | 'image'. Missing/unknown ⇒ 'transcript'
+    /// (normalised by `sanitize()` / the repository).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Bare file name inside `<app_data_dir>/note_images/` (image rows only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_file: Option<String>,
+    /// The user edited the text in the inline editor (missing ⇒ false)
+    #[serde(default, skip_serializing_if = "crate::notes::is_false")]
+    pub edited: bool,
+}
+
+impl TranscriptSegment {
+    /// Normalise `kind` (unknown/missing ⇒ 'transcript') and drop `image_file` unless it is a
+    /// valid bare file name on an `image` row. Never fails: invalid values are dropped so one
+    /// bad item cannot make the whole meeting save fail.
+    pub fn sanitize(mut self) -> Self {
+        let kind = crate::notes::normalize_kind(self.kind.as_deref());
+        self.image_file = self.image_file.filter(|f| {
+            kind == crate::notes::NOTE_KIND_IMAGE && crate::notes::images::is_valid_image_file_name(f)
+        });
+        self.kind = Some(kind.to_string());
+        self
+    }
+}
+
+/// Parse and sanitise the `transcripts` items of `api_save_transcript`.
+pub(crate) fn parse_transcript_segments(
+    transcripts: Vec<serde_json::Value>,
+) -> Result<Vec<TranscriptSegment>, String> {
+    transcripts
+        .into_iter()
+        .map(|value| serde_json::from_value::<TranscriptSegment>(value).map(TranscriptSegment::sanitize))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            log_error!("Failed to parse transcript segments: {}", e);
+            format!("Invalid transcript data format: {}. Please check the data structure.", e)
+        })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -781,15 +848,33 @@ pub async fn api_delete_meeting<R: Runtime>(
 
     let pool = state.db_manager.pool();
 
-    match MeetingsRepository::delete_meeting(pool, &meeting_id).await {
-        Ok(true) => {
+    // Picture notes: the repository returns the image files referenced by the deleted rows
+    // and by no remaining row (checked inside the deletion transaction, so a file shared with
+    // another meeting, e.g. a recording saved twice, is kept); they are removed only after the commit,
+    // best-effort, so a missing file never fails the deletion.
+    match MeetingsRepository::delete_meeting_returning_images(pool, &meeting_id).await {
+        Ok(Some(image_files)) => {
+            if !image_files.is_empty() {
+                match crate::notes::images::note_images_dir(&_app) {
+                    Ok(dir) => {
+                        let removed = crate::notes::images::remove_image_files(&dir, &image_files);
+                        log_info!(
+                            "Removed {}/{} note images of deleted meeting {}",
+                            removed,
+                            image_files.len(),
+                            meeting_id
+                        );
+                    }
+                    Err(e) => log_warn!("Could not resolve note_images directory: {}", e),
+                }
+            }
             log_info!("Successfully deleted meeting {}", meeting_id);
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Meeting deleted successfully"
             }))
         }
-        Ok(false) => {
+        Ok(None) => {
             log_warn!("Meeting not found or already deleted: {}", meeting_id);
             Err(format!(
                 "Meeting not found or could not be deleted: {}",
@@ -897,14 +982,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
             // Convert Transcript to MeetingTranscript
             let meeting_transcripts = transcripts
                 .into_iter()
-                .map(|t| MeetingTranscript {
-                    id: t.id,
-                    text: t.transcript,
-                    timestamp: t.timestamp,
-                    audio_start_time: t.audio_start_time,
-                    audio_end_time: t.audio_end_time,
-                    duration: t.duration,
-                })
+                .map(MeetingTranscript::from)
                 .collect::<Vec<_>>();
 
             let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
@@ -968,15 +1046,8 @@ pub async fn api_save_transcript<R: Runtime>(
         auth_token.is_some()
     );
 
-    // Convert serde_json::Value to TranscriptSegment
-    let transcripts_to_save: Vec<TranscriptSegment> = transcripts
-        .into_iter()
-        .map(serde_json::from_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            log_error!("Failed to parse transcript segments: {}", e);
-            format!("Invalid transcript data format: {}. Please check the data structure.", e)
-        })?;
+    // Convert serde_json::Value to TranscriptSegment (kind/image_file normalised)
+    let transcripts_to_save: Vec<TranscriptSegment> = parse_transcript_segments(transcripts)?;
 
 
     let pool = state.db_manager.pool();
@@ -1432,5 +1503,69 @@ mod external_url_tests {
         ] {
             assert!(parse_external_url(raw).is_err(), "accepted {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod live_notes_tests {
+    use super::*;
+
+    #[test]
+    fn save_items_parse_with_and_without_note_fields() {
+        let items = vec![
+            serde_json::json!({"id": "1", "text": "old client", "timestamp": "t", "audio_start_time": 1.0}),
+            serde_json::json!({"id": "2", "text": "n", "timestamp": "t", "kind": "note", "image_file": null, "edited": true}),
+            serde_json::json!({"id": "3", "text": "", "timestamp": "t", "kind": "image", "image_file": "abc_1-2.png"}),
+            serde_json::json!({"id": "4", "text": "", "timestamp": "t", "kind": "image", "image_file": "../../etc/x.png"}),
+            serde_json::json!({"id": "5", "text": "x", "timestamp": "t", "kind": "bogus", "image_file": "abc.png"}),
+        ];
+        let parsed = parse_transcript_segments(items).unwrap();
+        let view: Vec<(Option<&str>, Option<&str>)> = parsed
+            .iter()
+            .map(|s| (s.kind.as_deref(), s.image_file.as_deref()))
+            .collect();
+        assert_eq!(
+            view,
+            vec![
+                (Some("transcript"), None),
+                (Some("note"), None),
+                (Some("image"), Some("abc_1-2.png")),
+                (Some("image"), None),
+                (Some("transcript"), None),
+            ]
+        );
+        assert_eq!(parsed[0].audio_start_time, Some(1.0));
+        let edited: Vec<bool> = parsed.iter().map(|s| s.edited).collect();
+        assert_eq!(edited, vec![false, true, false, false, false]);
+    }
+
+    #[test]
+    fn save_items_still_reject_structurally_invalid_data() {
+        let err = parse_transcript_segments(vec![serde_json::json!({"id": "1"})]).unwrap_err();
+        assert!(err.starts_with("Invalid transcript data format"));
+    }
+
+    #[test]
+    fn meeting_transcript_from_row() {
+        let row = crate::database::models::Transcript {
+            id: "t".into(),
+            meeting_id: "m".into(),
+            transcript: "".into(),
+            timestamp: "ts".into(),
+            summary: None,
+            action_items: None,
+            key_points: None,
+            audio_start_time: Some(2.0),
+            audio_end_time: None,
+            duration: None,
+            kind: None,
+            image_file: Some("../x.png".into()),
+            edited: true,
+        };
+        let t = MeetingTranscript::from(row);
+        assert_eq!(t.kind, "transcript");
+        assert_eq!(t.image_file, None);
+        assert!(t.edited);
+        assert_eq!(serde_json::to_value(&t).unwrap()["edited"], true);
     }
 }

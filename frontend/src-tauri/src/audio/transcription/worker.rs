@@ -15,6 +15,19 @@ use tauri::{AppHandle, Emitter, Runtime};
 // Sequence counter for transcript updates
 static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Allocate the next transcript `sequence_id` from the same process-wide counter the
+/// workers use. Live notes (`notes::commands`) take their ids from here so that they can
+/// never collide with engine segments (the counter is never reset, so ids are unique across
+/// recordings too) and the engine's ids stay small and almost consecutive.
+pub fn next_sequence_id() -> u64 {
+    SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Wall-clock `HH:MM:SS` (UTC) in exactly the format of `TranscriptUpdate.timestamp`
+pub fn current_timestamp_string() -> String {
+    format_current_timestamp()
+}
+
 // Speech detection flag - reset per recording session
 static SPEECH_DETECTED_EMITTED: AtomicBool = AtomicBool::new(false);
 

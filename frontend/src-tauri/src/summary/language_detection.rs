@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 use whatlang::{detect, Lang};
 
+use super::attachments::strip_note_marker_tokens;
 use super::processor::language_name_from_code;
 
 const MIN_MEANINGFUL_CHARS: usize = 20;
@@ -31,7 +32,9 @@ pub(crate) fn detect_summary_language(transcript_texts: &[String]) -> SummaryLan
     let mut saw_unsupported = false;
 
     for text in transcript_texts {
-        let cleaned = text.trim();
+        // `[Note]` / `[Image note: …]` markers are English UI tokens, not speech.
+        let stripped = strip_note_marker_tokens(text);
+        let cleaned = stripped.trim();
         let meaningful_chars = meaningful_char_count(cleaned);
         if meaningful_chars < MIN_MEANINGFUL_CHARS {
             continue;
@@ -203,6 +206,21 @@ mod tests {
         let texts = strings(&["ok", "12345", "..."]);
 
         assert_eq!(detect_summary_language(&texts).language, None);
+    }
+
+    #[test]
+    fn note_marker_tokens_do_not_count_toward_detection() {
+        // Only marker tokens: nothing meaningful remains.
+        let markers_only = strings(&["[00:01] [Image note: screenshot_of_dashboard.png] [Note]"]);
+        assert_eq!(
+            detect_summary_language(&markers_only).reason,
+            SummaryLanguageDetectionReason::Empty
+        );
+
+        let spanish = strings(&[
+            "[00:01] [Note] [Image note: whiteboard_architecture_overview.png] El equipo revisó la hoja de ruta y acordó los próximos pasos del proyecto.",
+        ]);
+        assert_eq!(detect_summary_language(&spanish).language, Some("es".to_string()));
     }
 
     #[test]

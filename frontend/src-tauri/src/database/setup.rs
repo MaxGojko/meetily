@@ -30,6 +30,9 @@ pub async fn initialize_database_on_startup(app: &AppHandle) -> Result<(), Strin
             .await
             .map_err(|e| format!("Failed to initialize database manager: {}", e))?;
 
+        // Background sweep of orphaned picture-note images (never blocks startup)
+        crate::notes::images::spawn_orphan_sweep(app, db_manager.pool().clone());
+
         app.manage(AppState { db_manager });
         info!("Database initialized successfully");
     }

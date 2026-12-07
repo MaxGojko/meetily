@@ -46,9 +46,15 @@ impl TranscriptsRepository {
         // 2. Save each transcript segment with audio timing fields
         for segment in transcripts {
             let transcript_id = format!("transcript-{}", Uuid::new_v4());
+            // Defensive re-normalisation (api_save_transcript already sanitises)
+            let kind = crate::notes::normalize_kind(segment.kind.as_deref());
+            let image_file = segment.image_file.as_deref().filter(|f| {
+                kind == crate::notes::NOTE_KIND_IMAGE
+                    && crate::notes::images::is_valid_image_file_name(f)
+            });
             let result = sqlx::query(
-                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, kind, image_file, edited)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             )
             .bind(&transcript_id)
             .bind(&meeting_id)
@@ -57,6 +63,9 @@ impl TranscriptsRepository {
             .bind(segment.audio_start_time)
             .bind(segment.audio_end_time)
             .bind(segment.duration)
+            .bind(kind)
+            .bind(image_file)
+            .bind(segment.edited)
             .execute(&mut *transaction)
             .await;
 

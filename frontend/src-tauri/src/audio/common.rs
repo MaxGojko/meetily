@@ -63,6 +63,9 @@ pub(crate) fn create_transcript_segments(transcripts: &[(String, f64, f64)]) -> 
                 audio_start_time: Some(start_seconds),
                 audio_end_time: Some(end_seconds),
                 duration: Some(duration),
+                kind: None, // engine segment ('transcript')
+                image_file: None,
+                edited: false,
             }
         })
         .collect()
@@ -78,15 +81,21 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
         "last_updated": chrono::Utc::now().to_rfc3339(),
         "total_segments": segments.len(),
         "segments": segments.iter().enumerate().map(|(i, s)| {
-            serde_json::json!({
+            let mut segment = serde_json::json!({
                 "id": s.id,
                 "text": s.text,
                 "timestamp": s.timestamp,
                 "audio_start_time": s.audio_start_time,
                 "audio_end_time": s.audio_end_time,
                 "duration": s.duration,
-                "sequence_id": i
-            })
+                "sequence_id": i,
+                "kind": crate::notes::normalize_kind(s.kind.as_deref()),
+                "image_file": s.image_file
+            });
+            if s.edited {
+                segment["edited"] = serde_json::Value::Bool(true);
+            }
+            segment
         }).collect::<Vec<_>>()
     });
 

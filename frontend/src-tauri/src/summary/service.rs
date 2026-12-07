@@ -1,6 +1,7 @@
 use crate::database::repositories::{
     meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
+use crate::summary::attachments::{collect_image_attachments, ImageAttachment};
 use crate::summary::llm_client::LLMProvider;
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
@@ -74,6 +75,11 @@ struct SummaryCacheSource {
     max_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    /// Identities (file name, media type, content fingerprint) of the image
+    /// attachments the English summary was generated with. Omitted when empty
+    /// so caches of image-free runs are unchanged and older caches still match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    image_attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,7 +89,7 @@ struct EnglishSummaryCache {
     output_language: Option<String>,
 }
 
-fn stable_text_fingerprint(text: &str) -> String {
+pub(crate) fn stable_text_fingerprint(text: &str) -> String {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
 
@@ -123,7 +129,33 @@ fn build_summary_cache_source(
         max_tokens,
         temperature,
         top_p,
+        image_attachments: Vec::new(),
     }
+}
+
+fn with_image_attachments(
+    source: SummaryCacheSource,
+    attachments: &[ImageAttachment],
+) -> SummaryCacheSource {
+    SummaryCacheSource {
+        image_attachments: attachments.iter().map(ImageAttachment::cache_identity).collect(),
+        ..source
+    }
+}
+
+/// Non-fatal image notice stored in the result JSON next to the existing flags.
+/// Only present when picture notes were prepared for attachment.
+fn image_attachment_result_metadata(
+    prepared: usize,
+    delivery: crate::summary::llm_client::ImageDelivery,
+) -> Option<serde_json::Value> {
+    (prepared > 0).then(|| {
+        serde_json::json!({
+            "prepared": prepared,
+            "attached": delivery.attached,
+            "dropped_after_error": delivery.dropped_after_error,
+        })
+    })
 }
 
 fn template_cache_fingerprint(template: &Template) -> String {
@@ -302,6 +334,7 @@ impl SummaryService {
     }
 
     fn detect_summary_language_from_text(text: &str) -> Option<String> {
+        // Note/picture marker tokens are stripped inside detect_summary_language.
         let transcript_texts = [text.to_string()];
         let detection = detect_summary_language(&transcript_texts);
         match &detection.language {
@@ -505,6 +538,18 @@ impl SummaryService {
         };
         let template_fingerprint = template_cache_fingerprint(&template);
 
+        // Picture notes for vision-capable providers (empty for every other
+        // provider, for meetings without image markers, and on any problem).
+        let image_attachments = collect_image_attachments(
+            &provider,
+            &pool,
+            &meeting_id,
+            &text,
+            app_data_dir.as_deref(),
+            &cancellation_token,
+        )
+        .await;
+
         let cache_source = build_summary_cache_source(
             &text,
             &custom_prompt,
@@ -519,6 +564,7 @@ impl SummaryService {
             custom_openai_temperature,
             custom_openai_top_p,
         );
+        let cache_source = with_image_attachments(cache_source, &image_attachments);
 
         let cached_english = match SummaryProcessesRepository::get_summary_data(&pool, &meeting_id).await {
             Err(e) => {
@@ -568,6 +614,7 @@ impl SummaryService {
             summary_language.as_deref(),
             detected_summary_language.as_deref(),
             cached_english.as_deref(),
+            &image_attachments,
         )
         .await;
 
@@ -579,15 +626,33 @@ impl SummaryService {
                     "✓ Successfully processed {} chunks for meeting_id: {}. Duration: {:.2}s",
                     generated.successful_chunk_count, meeting_id, duration
                 );
+                // A summary whose images were dropped after a provider rejection
+                // must not be reused later as if it had seen them.
+                let stored_cache_source = if generated.image_delivery.dropped_after_error {
+                    with_image_attachments(cache_source, &[])
+                } else {
+                    cache_source
+                };
                 let result_json = match build_summary_result_json(
                     &generated.final_markdown,
                     &generated.english_markdown,
-                    cache_source,
+                    stored_cache_source,
                     summary_language.as_deref(),
                     generated.reasoning_stripped,
                     generated.normalization_fallback,
                 ) {
-                    Ok(result) => result,
+                    Ok(mut result) => {
+                        if let (Some(metadata), Some(object)) = (
+                            image_attachment_result_metadata(
+                                image_attachments.len(),
+                                generated.image_delivery,
+                            ),
+                            result.as_object_mut(),
+                        ) {
+                            object.insert("image_attachments".to_string(), metadata);
+                        }
+                        result
+                    }
                     Err(error) => {
                         Self::update_process_failed(&pool, &meeting_id, started_at, &error).await;
                         Self::cleanup_cancellation_token(&meeting_id, started_at);
@@ -1105,6 +1170,76 @@ mod tests {
         .unwrap();
         assert_eq!(result["reasoning_stripped"], true);
         assert!(result.get("reasoning").is_none());
+    }
+
+    fn sample_attachment(data: &str) -> ImageAttachment {
+        ImageAttachment {
+            image_file: "abc.png".to_string(),
+            timestamp_label: Some("[00:03]".to_string()),
+            media_type: "image/png",
+            data_base64: data.to_string(),
+        }
+    }
+
+    fn cached_result_for(source: SummaryCacheSource) -> String {
+        build_summary_result_json(
+            "# Reunion\n## Points\nBonjour",
+            "# Meeting\n## Points\nHello",
+            source,
+            Some("fr"),
+            false,
+            false,
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    #[test]
+    fn image_free_cache_source_serialization_is_unchanged() {
+        let value = serde_json::to_value(sample_cache_source()).unwrap();
+        assert!(value.get("image_attachments").is_none());
+        // A cache written before this field existed still matches an image-free run.
+        let legacy: SummaryCacheSource = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy, sample_cache_source());
+    }
+
+    #[test]
+    fn cache_without_images_is_not_reused_for_a_run_with_images() {
+        let without_images = sample_cache_source();
+        let with_images = with_image_attachments(without_images.clone(), &[sample_attachment("AAAA")]);
+        assert_ne!(with_images, without_images);
+
+        let raw = cached_result_for(without_images.clone());
+        assert_eq!(extract_cached_english_markdown(&raw, &with_images, Some("de")).unwrap(), None);
+
+        let raw = cached_result_for(with_images.clone());
+        assert_eq!(
+            extract_cached_english_markdown(&raw, &with_images, Some("de")).unwrap(),
+            Some("# Meeting\n## Points\nHello".to_string())
+        );
+        assert_eq!(extract_cached_english_markdown(&raw, &without_images, Some("de")).unwrap(), None);
+
+        // Same file name, different prepared content -> different fingerprint.
+        let changed = with_image_attachments(without_images.clone(), &[sample_attachment("BBBB")]);
+        assert_eq!(extract_cached_english_markdown(&raw, &changed, Some("de")).unwrap(), None);
+
+        // A run whose images were dropped after a rejection stores an image-free
+        // source, so a later run that can attach them regenerates.
+        let raw = cached_result_for(with_image_attachments(with_images.clone(), &[]));
+        assert_eq!(extract_cached_english_markdown(&raw, &with_images, Some("de")).unwrap(), None);
+    }
+
+    #[test]
+    fn image_attachment_metadata_only_when_images_were_prepared() {
+        use crate::summary::llm_client::ImageDelivery;
+        assert_eq!(image_attachment_result_metadata(0, ImageDelivery::default()), None);
+        assert_eq!(
+            image_attachment_result_metadata(
+                2,
+                ImageDelivery { attached: 0, dropped_after_error: true }
+            ),
+            Some(serde_json::json!({"prepared": 2, "attached": 0, "dropped_after_error": true}))
+        );
     }
 
     #[test]

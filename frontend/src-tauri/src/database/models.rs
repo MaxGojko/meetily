@@ -35,6 +35,19 @@ pub struct Transcript {
     pub audio_start_time: Option<f64>,
     pub audio_end_time: Option<f64>,
     pub duration: Option<f64>,
+    // Live notes: 'transcript' | 'note' | 'image' (column added by migration 20261207000000).
+    // `#[sqlx(default)]` keeps `FromRow` working for queries/rows that lack the column.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Bare file name inside `<app_data_dir>/note_images/` for `image` rows
+    #[sqlx(default)]
+    #[serde(default)]
+    pub image_file: Option<String>,
+    /// The user changed the text in the inline editor (shown verbatim, no filler-word cleanup)
+    #[sqlx(default)]
+    #[serde(default)]
+    pub edited: bool,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

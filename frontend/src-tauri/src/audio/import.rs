@@ -1182,6 +1182,9 @@ mod tests {
                 audio_start_time: Some(0.0),
                 audio_end_time: Some(1.5),
                 duration: Some(1.5),
+                kind: None,
+                image_file: None,
+                edited: false,
             },
             TranscriptSegment {
                 id: "t-2".to_string(),
@@ -1190,6 +1193,9 @@ mod tests {
                 audio_start_time: Some(2.0),
                 audio_end_time: Some(3.5),
                 duration: Some(1.5),
+                kind: None,
+                image_file: None,
+                edited: false,
             },
         ];
 

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use log::{info, warn};
+use crate::summary::attachments::{provider_supports_image_attachments, ImageAttachment};
 
 const REQUEST_TIMEOUT_DURATION: Duration = Duration::from_secs(300);
 
@@ -108,6 +109,143 @@ pub struct ClaudeRequest {
     pub max_tokens: u32,
     pub system: String,
     pub messages: Vec<ChatMessage>,
+}
+
+/// Claude `max_tokens`. Shared budget: on models with thinking enabled by
+/// default this covers thinking tokens as well as the answer.
+const CLAUDE_MAX_TOKENS: u32 = 8192;
+
+/// Builds the user-message `content` for a request with image attachments:
+/// the prompt text first, then for each image a short label text block
+/// followed by the image block in the provider's format.
+///
+/// Only the Claude shape exists today; an OpenAI-style `image_url` shape would
+/// be another arm here plus a `provider_supports_image_attachments` change.
+fn build_user_content_with_images(
+    provider: &LLMProvider,
+    user_prompt: &str,
+    images: &[ImageAttachment],
+) -> Option<serde_json::Value> {
+    if images.is_empty() || !provider_supports_image_attachments(provider) {
+        return None;
+    }
+    match provider {
+        LLMProvider::Claude => {
+            let mut blocks = Vec::with_capacity(1 + images.len() * 2);
+            blocks.push(serde_json::json!({"type": "text", "text": user_prompt}));
+            for image in images {
+                blocks.push(serde_json::json!({"type": "text", "text": image.label()}));
+                blocks.push(serde_json::json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.media_type,
+                        "data": image.data_base64,
+                    }
+                }));
+            }
+            Some(serde_json::Value::Array(blocks))
+        }
+        _ => None,
+    }
+}
+
+/// Claude Messages API body. Without images this is exactly the legacy
+/// plain-string `ClaudeRequest`.
+pub(crate) fn build_claude_body(
+    model_name: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    images: &[ImageAttachment],
+) -> serde_json::Value {
+    let mut body = serde_json::json!(ClaudeRequest {
+        system: system_prompt.to_string(),
+        model: model_name.to_string(),
+        max_tokens: CLAUDE_MAX_TOKENS,
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: user_prompt.to_string(),
+        }]
+    });
+    if let Some(content) = build_user_content_with_images(&LLMProvider::Claude, user_prompt, images) {
+        body["messages"][0]["content"] = content;
+    }
+    body
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLAUDE_URL_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Points Claude requests on the current thread at a local mock server.
+#[cfg(test)]
+pub(crate) fn set_claude_url_override_for_tests(url: Option<String>) {
+    CLAUDE_URL_OVERRIDE.with(|cell| *cell.borrow_mut() = url);
+}
+
+fn claude_messages_url() -> String {
+    #[cfg(test)]
+    if let Some(url) = CLAUDE_URL_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return url;
+    }
+    "https://api.anthropic.com/v1/messages".to_string()
+}
+
+/// An LLM request failure, keeping the HTTP status for retry decisions.
+#[derive(Debug)]
+struct LlmRequestError {
+    message: String,
+    status: Option<reqwest::StatusCode>,
+    /// Raw HTTP error body (empty for non-HTTP errors). Never logged: it may echo content.
+    body: String,
+}
+
+impl From<String> for LlmRequestError {
+    fn from(message: String) -> Self {
+        Self { message, status: None, body: String::new() }
+    }
+}
+
+impl From<&str> for LlmRequestError {
+    fn from(message: &str) -> Self {
+        Self { message: message.to_string(), status: None, body: String::new() }
+    }
+}
+
+/// Whether an HTTP error was plausibly caused by the image attachments: 413 always; 400 only
+/// when the error message talks about the attachments (invalid image, media type, base64,
+/// too large / too many). Other 400s (unknown model, bad parameter…) are returned as-is.
+fn is_attachment_rejection(status: Option<reqwest::StatusCode>, body: &str) -> bool {
+    match status.map(|status| status.as_u16()) {
+        Some(413) => true,
+        Some(400) => error_mentions_attachments(body),
+        _ => false,
+    }
+}
+
+/// Anthropic error bodies look like
+/// `{"type":"error","error":{"type":"invalid_request_error","message":"…"}}`; match on the
+/// message when the body has that shape, otherwise on the raw body.
+fn error_mentions_attachments(body: &str) -> bool {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| json["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| body.to_string())
+        .to_lowercase();
+    ["image", "media_type", "media type", "base64", "too large", "too many"]
+        .iter()
+        .any(|needle| message.contains(needle))
+}
+
+/// What happened to image attachments on a completed call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ImageDelivery {
+    /// Images included in the request that produced the completion.
+    pub attached: usize,
+    /// Images were sent, rejected with a 4xx, and the call was retried without them.
+    pub dropped_after_error: bool,
 }
 
 // Claude-specific response structure
@@ -271,10 +409,101 @@ pub(crate) async fn generate_summary(
     app_data_dir: Option<&PathBuf>,
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<LlmCompletion, String> {
+    generate_summary_impl(
+        client, provider, model_name, api_key, system_prompt, user_prompt, ollama_endpoint,
+        custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir, cancellation_token,
+        &[],
+    )
+    .await
+    .map_err(|error| error.message)
+}
+
+/// Like [`generate_summary`], but attaches `images` when the provider supports
+/// them. If the request with images is rejected with 400/413, it is retried
+/// once without them (the images then stay represented by their text markers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_summary_with_images(
+    client: &Client,
+    provider: &LLMProvider,
+    model_name: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    ollama_endpoint: Option<&str>,
+    custom_openai_endpoint: Option<&str>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    app_data_dir: Option<&PathBuf>,
+    cancellation_token: Option<&CancellationToken>,
+    images: &[ImageAttachment],
+) -> Result<(LlmCompletion, ImageDelivery), String> {
+    if images.is_empty() || !provider_supports_image_attachments(provider) {
+        return generate_summary(
+            client, provider, model_name, api_key, system_prompt, user_prompt, ollama_endpoint,
+            custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir,
+            cancellation_token,
+        )
+        .await
+        .map(|completion| (completion, ImageDelivery::default()));
+    }
+
+    match generate_summary_impl(
+        client, provider, model_name, api_key, system_prompt, user_prompt, ollama_endpoint,
+        custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir, cancellation_token,
+        images,
+    )
+    .await
+    {
+        Ok(completion) => Ok((
+            completion,
+            ImageDelivery { attached: images.len(), dropped_after_error: false },
+        )),
+        Err(error)
+            if is_attachment_rejection(error.status, &error.body)
+                && !cancellation_token.is_some_and(CancellationToken::is_cancelled) =>
+        {
+            warn!(
+                "{} rejected the request with {} image attachment(s) (status={}); retrying once without images",
+                provider_name(provider),
+                images.len(),
+                error.status.map(|s| s.as_u16()).unwrap_or_default()
+            );
+            generate_summary(
+                client, provider, model_name, api_key, system_prompt, user_prompt,
+                ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
+                app_data_dir, cancellation_token,
+            )
+            .await
+            .map(|completion| {
+                (completion, ImageDelivery { attached: 0, dropped_after_error: true })
+            })
+        }
+        Err(error) => Err(error.message),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generate_summary_impl(
+    client: &Client,
+    provider: &LLMProvider,
+    model_name: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    ollama_endpoint: Option<&str>,
+    custom_openai_endpoint: Option<&str>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    app_data_dir: Option<&PathBuf>,
+    cancellation_token: Option<&CancellationToken>,
+    images: &[ImageAttachment],
+) -> Result<LlmCompletion, LlmRequestError> {
     // Check if cancelled before starting
     if let Some(token) = cancellation_token {
         if token.is_cancelled() {
-            return Err("Summary generation was cancelled".to_string());
+            return Err("Summary generation was cancelled".into());
         }
     }
 
@@ -295,7 +524,7 @@ pub(crate) async fn generate_summary(
             content,
             reasoning_stripped: false,
         })
-        .map_err(|e| e.to_string());
+        .map_err(|e| e.to_string().into());
     }
 
     let (api_url, mut headers) = match provider {
@@ -342,7 +571,7 @@ pub(crate) async fn generate_summary(
                     .parse()
                     .map_err(|_| "Invalid anthropic version".to_string())?,
             );
-            ("https://api.anthropic.com/v1/messages".to_string(), header_map)
+            (claude_messages_url(), header_map)
         }
         LLMProvider::BuiltInAI => {
             // This case is handled earlier with early returns
@@ -378,20 +607,19 @@ pub(crate) async fn generate_summary(
             top_p,
         )
     } else {
-        serde_json::json!(ClaudeRequest {
-            system: system_prompt.to_string(),
-            model: model_name.to_string(),
-            // Shared budget: on models with thinking enabled by default this
-            // covers thinking tokens as well as the answer.
-            max_tokens: 8192,
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: user_prompt.to_string(),
-            }]
-        })
+        build_claude_body(model_name, system_prompt, user_prompt, images)
     };
 
-    info!("🐞 LLM Request to {}: model={}", provider_name(provider), model_name);
+    if images.is_empty() {
+        info!("🐞 LLM Request to {}: model={}", provider_name(provider), model_name);
+    } else {
+        info!(
+            "🐞 LLM Request to {}: model={}, image_attachments={}",
+            provider_name(provider),
+            model_name,
+            images.len()
+        );
+    }
 
     // Send request with timeout and cancellation support
     let request_future = client
@@ -417,7 +645,7 @@ pub(crate) async fn generate_summary(
                 })?
             }
             _ = token.cancelled() => {
-                return Err("Summary generation was cancelled".to_string());
+                return Err("Summary generation was cancelled".into());
             }
         }
     } else {
@@ -442,10 +670,11 @@ pub(crate) async fn generate_summary(
             .unwrap_or_else(|error| format!("Failed to read LLM error response body: {error}"));
         if provider != &LLMProvider::Ollama || !ollama_rejects_reasoning_effort(status, &error_body) {
             warn!("{}", llm_http_failure_log_message(provider, status, error_body.len()));
-            return Err(format!(
-                "LLM API request failed with status {}: {}",
-                status, error_body
-            ));
+            return Err(LlmRequestError {
+                message: format!("LLM API request failed with status {}: {}", status, error_body),
+                status: Some(status),
+                body: error_body,
+            });
         }
 
         warn!("Ollama rejected reasoning_effort; retrying once without it");
@@ -480,10 +709,11 @@ pub(crate) async fn generate_summary(
             .await?
             .unwrap_or_else(|error| format!("Failed to read LLM error response body: {error}"));
         warn!("{}", llm_http_failure_log_message(provider, status, error_body.len()));
-        return Err(format!(
-            "LLM API request failed with status {}: {}",
-            status, error_body
-        ));
+        return Err(LlmRequestError {
+            message: format!("LLM API request failed with status {}: {}", status, error_body),
+            status: Some(status),
+            body: error_body,
+        });
     }
 
     // Parse response based on provider
@@ -510,7 +740,7 @@ pub(crate) async fn generate_summary(
         .map_err(|e| format!("Failed to parse LLM response: {}", e))?;
 
         info!("🐞 LLM Response received from {}", provider_name(provider));
-        chat_response.completion()
+        chat_response.completion().map_err(LlmRequestError::from)
     }
 }
 
@@ -528,18 +758,10 @@ fn llm_http_failure_log_message(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::{cell::Cell, task::Poll};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        sync::oneshot,
-        time::{timeout, Duration},
-    };
+pub(crate) mod test_support {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    pub(crate) async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];
 
@@ -570,7 +792,7 @@ mod tests {
         }
     }
 
-    fn request_json(request: &[u8]) -> serde_json::Value {
+    pub(crate) fn request_json(request: &[u8]) -> serde_json::Value {
         let headers_end = request
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -578,6 +800,35 @@ mod tests {
             .expect("request should contain complete headers");
         serde_json::from_slice(&request[headers_end..]).expect("request body should be valid JSON")
     }
+
+    /// Writes a complete HTTP response and flushes.
+    pub(crate) async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status_line: &str,
+        body: &[u8],
+    ) {
+        let headers = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{read_http_request, request_json, write_http_response};
+    use super::*;
+    use serde_json::json;
+    use std::{cell::Cell, task::Poll};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::TcpListener,
+        sync::oneshot,
+        time::{timeout, Duration},
+    };
 
     #[test]
     fn only_ollama_disables_reasoning_and_custom_sampling_is_preserved() {
@@ -974,6 +1225,327 @@ mod tests {
                 content: "Meeting summary.".to_string(),
                 reasoning_stripped: true,
             })
+        );
+    }
+
+    fn attachment(file: &str, label: Option<&str>) -> ImageAttachment {
+        ImageAttachment {
+            image_file: file.to_string(),
+            timestamp_label: label.map(str::to_string),
+            media_type: "image/png",
+            data_base64: "iVBORw0KGgo=".to_string(),
+        }
+    }
+
+    const CLAUDE_OK_BODY: &[u8] = br#"{"content":[{"type":"text","text":"Meeting summary."}]}"#;
+
+    #[test]
+    fn claude_body_without_images_is_the_legacy_plain_string_request() {
+        let body = build_claude_body("model-x", "sys", "user prompt", &[]);
+        assert_eq!(
+            body,
+            json!({
+                "model": "model-x",
+                "max_tokens": 8192,
+                "system": "sys",
+                "messages": [{"role": "user", "content": "user prompt"}]
+            })
+        );
+        // Byte-for-byte identical to serialising the legacy struct directly.
+        let legacy = serde_json::to_vec(&json!(ClaudeRequest {
+            system: "sys".to_string(),
+            model: "model-x".to_string(),
+            max_tokens: 8192,
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "user prompt".to_string(),
+            }],
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_vec(&body).unwrap(), legacy);
+    }
+
+    #[test]
+    fn claude_body_with_images_uses_text_then_labelled_image_blocks() {
+        let mut jpeg = attachment("b.jpg", None);
+        jpeg.media_type = "image/jpeg";
+        let body = build_claude_body(
+            "model-x",
+            "sys",
+            "user prompt",
+            &[attachment("a.png", Some("[01:15]")), jpeg],
+        );
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "user prompt"},
+                {"type": "text", "text": "Image note a.png (pasted at [01:15]):"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                {"type": "text", "text": "Image note b.jpg:"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "iVBORw0KGgo="}},
+            ])
+        );
+    }
+
+    #[test]
+    fn only_attachment_related_400_and_any_413_count_as_attachment_rejections() {
+        let image_error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.2.image.source.base64: image exceeds 5 MB maximum"}}"#;
+        for (code, expected) in [(400, true), (413, true), (401, false), (429, false), (500, false)] {
+            assert_eq!(
+                is_attachment_rejection(Some(reqwest::StatusCode::from_u16(code).unwrap()), image_error),
+                expected,
+                "{code}"
+            );
+        }
+        let status = |code| Some(reqwest::StatusCode::from_u16(code).unwrap());
+        assert!(is_attachment_rejection(status(413), ""));
+        assert!(is_attachment_rejection(status(400), "Request Too Large"));
+        assert!(is_attachment_rejection(
+            status(400),
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid MEDIA_TYPE"}}"#
+        ));
+        assert!(!is_attachment_rejection(
+            status(400),
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"model: claude-x not found"}}"#
+        ));
+        assert!(!is_attachment_rejection(status(400), ""));
+        assert!(!is_attachment_rejection(None, image_error));
+    }
+
+    async fn claude_with_images(
+        endpoint: String,
+        token: Option<&CancellationToken>,
+        images: &[ImageAttachment],
+    ) -> Result<(LlmCompletion, ImageDelivery), String> {
+        set_claude_url_override_for_tests(Some(endpoint));
+        let result = generate_summary_with_images(
+            &Client::new(),
+            &LLMProvider::Claude,
+            "model",
+            "test-key",
+            "system",
+            "user",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            token,
+            images,
+        )
+        .await;
+        set_claude_url_override_for_tests(None);
+        result
+    }
+
+    #[tokio::test]
+    async fn claude_images_are_sent_and_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let body = request_json(&read_http_request(&mut stream).await);
+            let content = body["messages"][0]["content"].as_array().unwrap().clone();
+            write_http_response(&mut stream, "200 OK", CLAUDE_OK_BODY).await;
+            content
+        });
+
+        let (completion, delivery) = claude_with_images(
+            format!("http://{address}/v1/messages"),
+            None,
+            &[attachment("a.png", Some("[00:05]"))],
+        )
+        .await
+        .unwrap();
+        let content = server.await.unwrap();
+        assert_eq!(completion.content, "Meeting summary.");
+        assert_eq!(delivery, ImageDelivery { attached: 1, dropped_after_error: false });
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[2]["type"], "image");
+    }
+
+    #[tokio::test]
+    async fn claude_400_with_images_retries_once_without_images() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let first = request_json(&read_http_request(&mut stream).await);
+            assert!(first["messages"][0]["content"].is_array());
+            write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"type":"error","error":{"type":"invalid_request_error","message":"Could not process image"}}"#,
+            )
+            .await;
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let retry = request_json(&read_http_request(&mut stream).await);
+            assert_eq!(retry["messages"][0]["content"], "user");
+            write_http_response(&mut stream, "200 OK", CLAUDE_OK_BODY).await;
+        });
+
+        let (completion, delivery) = claude_with_images(
+            format!("http://{address}/v1/messages"),
+            None,
+            &[attachment("a.png", None)],
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(completion.content, "Meeting summary.");
+        assert_eq!(delivery, ImageDelivery { attached: 0, dropped_after_error: true });
+    }
+
+    #[tokio::test]
+    async fn claude_401_with_images_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            write_http_response(&mut stream, "401 Unauthorized", b"bad key").await;
+            drop(stream);
+            // A retry would connect again; give it a moment to show up.
+            timeout(Duration::from_millis(300), listener.accept()).await.is_ok()
+        });
+
+        let error = claude_with_images(
+            format!("http://{address}/v1/messages"),
+            None,
+            &[attachment("a.png", None)],
+        )
+        .await
+        .unwrap_err();
+        assert!(!server.await.unwrap(), "401 must not trigger an image-less retry");
+        assert!(error.contains("401"));
+    }
+
+    #[tokio::test]
+    async fn claude_400_unrelated_to_images_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"type":"error","error":{"type":"invalid_request_error","message":"model: unknown-model not found"}}"#,
+            )
+            .await;
+            drop(stream);
+            timeout(Duration::from_millis(300), listener.accept()).await.is_ok()
+        });
+
+        let error = claude_with_images(
+            format!("http://{address}/v1/messages"),
+            None,
+            &[attachment("a.png", None)],
+        )
+        .await
+        .unwrap_err();
+        assert!(!server.await.unwrap(), "an unrelated 400 must not trigger an image-less retry");
+        assert!(error.contains("400"));
+        assert!(error.contains("unknown-model not found"), "original error is returned: {error}");
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_image_request_returns_promptly_without_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_seen, request_seen_rx) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let _ = request_seen.send(());
+            let _ = released.await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            timeout(Duration::from_millis(200), listener.accept()).await.is_ok()
+        });
+
+        let token = CancellationToken::new();
+        let images = [attachment("a.png", None)];
+        let endpoint = format!("http://{address}/v1/messages");
+        let cancel_token = token.clone();
+        let canceller = tokio::spawn(async move {
+            let _ = request_seen_rx.await;
+            cancel_token.cancel();
+        });
+        let result = timeout(
+            Duration::from_secs(2),
+            claude_with_images(endpoint, Some(&token), &images),
+        )
+        .await
+        .expect("cancellation should end the request promptly");
+        canceller.await.unwrap();
+        let _ = release.send(());
+        assert!(!server.await.unwrap(), "cancelled request must not be retried");
+        assert_eq!(result.unwrap_err(), "Summary generation was cancelled");
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_image_request_sends_nothing() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = claude_with_images(
+            "http://127.0.0.1:9/v1/messages".to_string(),
+            Some(&token),
+            &[attachment("a.png", None)],
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "Summary generation was cancelled");
+    }
+
+    #[tokio::test]
+    async fn non_vision_provider_ignores_images() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let body = request_json(&read_http_request(&mut stream).await);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                br#"{"choices":[{"message":{"content":"Meeting summary."}}]}"#,
+            )
+            .await;
+            body
+        });
+        let endpoint = format!("http://{address}");
+        let (completion, delivery) = generate_summary_with_images(
+            &Client::new(),
+            &LLMProvider::CustomOpenAI,
+            "model",
+            "",
+            "system",
+            "user",
+            None,
+            Some(&endpoint),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[attachment("a.png", None)],
+        )
+        .await
+        .unwrap();
+        let body = server.await.unwrap();
+        assert_eq!(completion.content, "Meeting summary.");
+        assert_eq!(delivery, ImageDelivery::default());
+        assert_eq!(
+            body,
+            build_openai_compat_chat_body(&LLMProvider::CustomOpenAI, "model", "system", "user", None, None, None)
         );
     }
 }

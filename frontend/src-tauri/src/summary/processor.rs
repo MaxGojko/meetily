@@ -1,4 +1,7 @@
-use crate::summary::llm_client::{generate_summary, LLMProvider};
+use crate::summary::attachments::{text_has_note_markers, ImageAttachment};
+use crate::summary::llm_client::{
+    generate_summary, generate_summary_with_images, ImageDelivery, LLMProvider,
+};
 use crate::summary::templates::Template;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -220,6 +223,22 @@ fn build_chunk_summary_user_prompt(chunk: &str) -> String {
     )
 }
 
+/// Explains `[Note]` / `[Image note: <id>]` marker lines. Only added to
+/// prompts when the transcript actually contains such markers.
+const NOTE_MARKERS_INSTRUCTION: &str = r#"**NOTES AND PICTURES IN THE SOURCE TEXT:**
+- Lines marked `[Note]` are notes typed by a meeting participant during the meeting. Treat them as high-signal source material.
+- Lines marked `[Image note: <id>]` mark a picture pasted at that point in the meeting; any text after the marker is the participant's caption.
+- If an image labelled `Image note <id>` is attached to this message, use its visible content (text, diagrams, charts, screenshots) as source material at that point in the meeting.
+- If no image with that id is attached, do not guess what the picture shows; at most mention that a picture was shared."#;
+
+fn with_note_markers_instruction(prompt: String, transcript: &str) -> String {
+    if text_has_note_markers(transcript) {
+        format!("{prompt}\n\n{NOTE_MARKERS_INSTRUCTION}")
+    } else {
+        prompt
+    }
+}
+
 fn build_combine_summary_user_prompt(combined_text: &str) -> String {
     format!(
         "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
@@ -357,6 +376,9 @@ pub(crate) struct GeneratedMeetingSummary {
     pub successful_chunk_count: i64,
     pub reasoning_stripped: bool,
     pub normalization_fallback: bool,
+    /// Image attachments actually delivered with the final-report call
+    /// (default when there were none, the cache was used, or chunking ran).
+    pub image_delivery: ImageDelivery,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +402,7 @@ pub(crate) async fn generate_meeting_summary(
     summary_language: Option<&str>,
     detected_transcript_language: Option<&str>,
     cached_english: Option<&str>,
+    image_attachments: &[ImageAttachment],
 ) -> Result<GeneratedMeetingSummary, String> {
     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
         return Err("Summary generation was cancelled".to_string());
@@ -387,6 +410,7 @@ pub(crate) async fn generate_meeting_summary(
     info!("Starting summary generation with provider: {:?}, model: {}", provider, model_name);
 
     let total_tokens = rough_token_count(text);
+    let mut image_delivery = ImageDelivery::default();
     let (mut english_markdown, successful_chunk_count, mut reasoning_stripped) =
         if let Some(cached) = resolve_cached_english(cached_english, summary_language) {
             info!("✓ Using cached English summary ({} chars), skipping pass 1", cached.len());
@@ -395,10 +419,20 @@ pub(crate) async fn generate_meeting_summary(
             let mut content_to_summarize = text.to_string();
             let successful_chunk_count;
             let mut stage_reasoning_stripped = false;
+            // Images only go with the call that reads the raw transcript. On the
+            // chunked path the final call reads chunk summaries, so none are sent.
+            let mut final_images = image_attachments;
 
             if (provider == &LLMProvider::Ollama || provider == &LLMProvider::BuiltInAI)
                 && total_tokens >= token_threshold
             {
+                if !final_images.is_empty() {
+                    warn!(
+                        "Chunked summarization does not send image attachments; {} picture note(s) stay text markers",
+                        final_images.len()
+                    );
+                    final_images = &[];
+                }
                 let chunks = chunk_text(text, token_threshold - 300, 100);
                 let num_chunks = chunks.len();
                 let mut chunk_summaries = Vec::with_capacity(num_chunks);
@@ -406,7 +440,8 @@ pub(crate) async fn generate_meeting_summary(
                     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
                         return Err("Summary generation was cancelled".to_string());
                     }
-                    let prompt = build_chunk_summary_user_prompt(chunk);
+                    let prompt =
+                        with_note_markers_instruction(build_chunk_summary_user_prompt(chunk), text);
                     for attempt in 1..=MAX_CHUNK_ATTEMPTS {
                         let result = match generate_summary(
                             client, provider, model_name, api_key, "You are an expert meeting summarizer.",
@@ -488,9 +523,12 @@ pub(crate) async fn generate_meeting_summary(
             }
 
             info!("Generating final markdown report with template: {}", template_id);
-            let final_system_prompt = build_final_report_system_prompt(
-                &template.to_section_instructions(),
-                &template.to_markdown_structure(),
+            let final_system_prompt = with_note_markers_instruction(
+                build_final_report_system_prompt(
+                    &template.to_section_instructions(),
+                    &template.to_markdown_structure(),
+                ),
+                text,
             );
             let mut final_user_prompt =
                 format!("<transcript_chunks>\n{content_to_summarize}\n</transcript_chunks>\n");
@@ -499,12 +537,13 @@ pub(crate) async fn generate_meeting_summary(
                 final_user_prompt.push_str(custom_prompt);
                 final_user_prompt.push_str("\n</user_context>");
             }
-            let completion = generate_summary(
+            let (completion, delivery) = generate_summary_with_images(
                 client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
                 ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                app_data_dir, cancellation_token,
+                app_data_dir, cancellation_token, final_images,
             )
             .await?;
+            image_delivery = delivery;
             let cleaned = clean_llm_markdown_detailed(&completion.content);
             stage_reasoning_stripped |= completion.reasoning_stripped || cleaned.reasoning_stripped;
             require_visible_markdown("Final summary", &cleaned)?;
@@ -548,6 +587,7 @@ pub(crate) async fn generate_meeting_summary(
         successful_chunk_count,
         reasoning_stripped,
         normalization_fallback,
+        image_delivery,
     })
 }
 
@@ -903,6 +943,111 @@ mod tests {
                 Err("Translation returned no visible summary content after reasoning removal".to_string())
             );
         }
+    }
+
+    #[test]
+    fn prompts_are_unchanged_without_note_markers() {
+        let final_prompt = build_final_report_system_prompt("Fill", "# Title");
+        let transcript = "[00:01] We noted the plan.\n[00:02] Note: ship [soon]";
+        assert_eq!(with_note_markers_instruction(final_prompt.clone(), transcript), final_prompt);
+        let chunk_prompt = build_chunk_summary_user_prompt(transcript);
+        assert_eq!(with_note_markers_instruction(chunk_prompt.clone(), transcript), chunk_prompt);
+    }
+
+    #[test]
+    fn prompts_explain_note_markers_when_present() {
+        let final_prompt = build_final_report_system_prompt("Fill", "# Title");
+        for transcript in [
+            "[00:01] hello\n[00:02] [Note] decision recorded",
+            "[00:01] hello\n[00:03] [Image note: abc.png] the whiteboard",
+        ] {
+            let extended = with_note_markers_instruction(final_prompt.clone(), transcript);
+            assert!(extended.starts_with(&final_prompt));
+            assert!(extended.ends_with(NOTE_MARKERS_INSTRUCTION));
+            assert!(extended.contains("`[Note]`"));
+            assert!(extended.contains("`[Image note: <id>]`"));
+            assert!(extended.contains("do not guess"));
+        }
+    }
+
+    fn test_template() -> Template {
+        Template {
+            name: "Test".to_string(),
+            description: "Test template".to_string(),
+            sections: vec![crate::summary::templates::TemplateSection {
+                title: "Summary".to_string(),
+                instruction: "Summarize".to_string(),
+                format: "paragraph".to_string(),
+                item_format: None,
+                example_item_format: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_images_go_only_with_the_final_report_call() {
+        use crate::summary::llm_client::set_claude_url_override_for_tests;
+        use crate::summary::llm_client::test_support::{
+            read_http_request, request_json, write_http_response,
+        };
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for reply in ["# Meeting\n## Summary\nEnglish", "# Réunion\n## Résumé\nFrançais"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                bodies.push(request_json(&read_http_request(&mut stream).await));
+                let body = serde_json::json!({"content": [{"type": "text", "text": reply}]});
+                write_http_response(&mut stream, "200 OK", body.to_string().as_bytes()).await;
+            }
+            bodies
+        });
+
+        let images = [ImageAttachment {
+            image_file: "abc.png".to_string(),
+            timestamp_label: Some("[00:03]".to_string()),
+            media_type: "image/png",
+            data_base64: "iVBORw0KGgo=".to_string(),
+        }];
+        set_claude_url_override_for_tests(Some(format!("http://{address}/v1/messages")));
+        let generated = generate_meeting_summary(
+            &Client::new(),
+            &LLMProvider::Claude,
+            "model",
+            "key",
+            "[00:01] hello\n[00:03] [Image note: abc.png] whiteboard",
+            "",
+            "test",
+            &test_template(),
+            100000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("fr"),
+            Some("en"),
+            None,
+            &images,
+        )
+        .await;
+        set_claude_url_override_for_tests(None);
+        let generated = generated.unwrap();
+        let bodies = server.await.unwrap();
+
+        assert_eq!(generated.final_markdown, "# Réunion\n## Résumé\nFrançais");
+        assert_eq!(generated.image_delivery.attached, 1);
+        let final_content = bodies[0]["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(final_content[1]["text"], "Image note abc.png (pasted at [00:03]):");
+        assert_eq!(final_content[2]["type"], "image");
+        assert!(bodies[0]["system"].as_str().unwrap().contains(NOTE_MARKERS_INSTRUCTION));
+        // Translation pass: plain string content, no images, unchanged prompt.
+        assert!(bodies[1]["messages"][0]["content"].is_string());
+        assert!(!bodies[1]["system"].as_str().unwrap().contains("Image note"));
     }
 
     #[test]
