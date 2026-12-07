@@ -18,6 +18,7 @@ import {
   readCachedDetectedSummaryLanguage,
 } from '@/lib/summary-language-preferences';
 import { parseSummaryContent, readSummaryMetadata } from '@/lib/summary-content';
+import { buildSummaryTranscriptPayload as buildSummaryPayloadText } from '@/lib/summaryTranscript';
 
 async function resolveSummaryLanguage(
   meetingId: string,
@@ -355,7 +356,9 @@ export function useSummaryGeneration({
 
       const summaryLanguage = await resolveSummaryLanguage(
         meeting.id,
-        transcriptTexts?.length ? transcriptTexts : [transcriptText],
+        // Builder-provided texts never contain note markers or image file names; an empty
+        // list (e.g. only uncaptioned pictures) must not fall back to the marker text
+        transcriptTexts ?? [transcriptText],
       );
       if (!mountedRef.current || visibleMeetingIdRef.current !== meeting.id || generationId !== generationIdRef.current) {
         return;
@@ -433,22 +436,11 @@ export function useSummaryGeneration({
     }
   }, []);
 
-  const buildSummaryTranscriptPayload = useCallback((allTranscripts: Transcript[]) => {
-    const formatTime = (seconds: number | undefined, fallbackTimestamp: string): string => {
-      if (seconds === undefined) {
-        return fallbackTimestamp;
-      }
-      const totalSecs = Math.floor(seconds);
-      return `[${Math.floor(totalSecs / 60).toString().padStart(2, '0')}:${(totalSecs % 60).toString().padStart(2, '0')}]`;
-    };
-
-    return {
-      transcriptText: allTranscripts
-        .map((transcript) => `${formatTime(transcript.audio_start_time, transcript.timestamp)} ${transcript.text}`)
-        .join('\n'),
-      transcriptTexts: allTranscripts.map((transcript) => transcript.text),
-    };
-  }, []);
+  // Marker lines for typed notes / picture notes are parsed by the Rust summary code
+  const buildSummaryTranscriptPayload = useCallback(
+    (allTranscripts: Transcript[]) => buildSummaryPayloadText(allTranscripts),
+    [],
+  );
 
   const showPreflightError = useCallback((message: string) => {
     setSummaryError(message);

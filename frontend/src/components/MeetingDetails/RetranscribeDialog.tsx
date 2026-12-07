@@ -295,7 +295,7 @@ export function RetranscribeDialog({
               ? progress?.message || 'Processing audio...'
               : error
                 ? 'An error occurred during retranscription'
-                : 'Re-process the audio with different language settings'}
+                : 'Re-process the audio with different language settings. The speech transcript is replaced; typed notes and pictures are kept.'}
           </DialogDescription>
         </DialogHeader>
 

@@ -26,6 +26,9 @@ export interface StoredTranscript {
   audio_start_time?: number;  // Recording-relative start time in seconds
   audio_end_time?: number;    // Recording-relative end time in seconds
   duration?: number;          // Duration in seconds
+  kind?: 'transcript' | 'note' | 'image'; // Live notes (absent = transcript)
+  image_file?: string | null; // Picture note file name
+  edited?: boolean;           // Text was edited by the user
   [key: string]: any;         // Allow additional fields from TranscriptUpdate
 }
 
@@ -233,6 +236,7 @@ class IndexedDBService {
 
       const storedTranscript: StoredTranscript = {
         ...transcript,
+        sequenceId: transcript.sequenceId ?? transcript.sequence_id,
         meetingId,
         storedAt: Date.now()
       };
@@ -271,6 +275,106 @@ class IndexedDBService {
   }
 
   /**
+   * Visit every stored transcript of a meeting whose sequence_id matches.
+   * Stored rows carry the TranscriptUpdate field `sequence_id` (older rows may only
+   * have `sequenceId`), so both are checked. Uses the existing meetingId index:
+   * no schema change.
+   */
+  private async forEachTranscriptWithSequence(
+    meetingId: string,
+    sequenceId: number,
+    visit: (cursor: IDBCursorWithValue, value: StoredTranscript) => void,
+    alsoTouchMeeting?: (meeting: MeetingMetadata, matched: number) => void
+  ): Promise<number> {
+    if (!this.db) await this.init();
+
+    const transaction = this.db!.transaction(['transcripts', 'meetings'], 'readwrite');
+    const index = transaction.objectStore('transcripts').index('meetingId');
+    const meetingsStore = transaction.objectStore('meetings');
+
+    const matched = await new Promise<number>((resolve, reject) => {
+      let count = 0;
+      const request = index.openCursor(IDBKeyRange.only(meetingId));
+      request.onsuccess = (event) => {
+        const cursor = (event.target as IDBRequest<IDBCursorWithValue>).result;
+        if (!cursor) {
+          resolve(count);
+          return;
+        }
+        const value = cursor.value as StoredTranscript;
+        const valueSeq = value.sequence_id ?? value.sequenceId;
+        if (valueSeq === sequenceId) {
+          count += 1;
+          visit(cursor, value);
+        }
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error);
+    });
+
+    if (alsoTouchMeeting) {
+      await new Promise<void>((resolve, reject) => {
+        const getRequest = meetingsStore.get(meetingId);
+        getRequest.onsuccess = () => {
+          const meeting = getRequest.result as MeetingMetadata | undefined;
+          if (!meeting) {
+            resolve();
+            return;
+          }
+          alsoTouchMeeting(meeting, matched);
+          const putRequest = meetingsStore.put(meeting);
+          putRequest.onsuccess = () => resolve();
+          putRequest.onerror = () => reject(putRequest.error);
+        };
+        getRequest.onerror = () => reject(getRequest.error);
+      });
+    }
+
+    return matched;
+  }
+
+  /**
+   * Update the text of a stored transcript/note (crash recovery mirror of a user edit)
+   */
+  async updateTranscriptText(meetingId: string, sequenceId: number, text: string): Promise<void> {
+    try {
+      await this.forEachTranscriptWithSequence(
+        meetingId,
+        sequenceId,
+        (cursor, value) => {
+          cursor.update({ ...value, text, edited: true, storedAt: Date.now() });
+        },
+        (meeting) => {
+          meeting.lastUpdated = Date.now();
+        }
+      );
+    } catch (error) {
+      console.warn('Failed to update transcript in IndexedDB:', error);
+    }
+  }
+
+  /**
+   * Delete a stored transcript/note by sequence_id (crash recovery mirror of a user delete)
+   */
+  async deleteTranscriptBySequence(meetingId: string, sequenceId: number): Promise<void> {
+    try {
+      await this.forEachTranscriptWithSequence(
+        meetingId,
+        sequenceId,
+        (cursor) => {
+          cursor.delete();
+        },
+        (meeting, matched) => {
+          meeting.lastUpdated = Date.now();
+          meeting.transcriptCount = Math.max(0, (meeting.transcriptCount || 0) - matched);
+        }
+      );
+    } catch (error) {
+      console.warn('Failed to delete transcript from IndexedDB:', error);
+    }
+  }
+
+  /**
    * Get all transcripts for a meeting
    */
   async getTranscripts(meetingId: string): Promise<StoredTranscript[]> {
@@ -285,8 +389,11 @@ class IndexedDBService {
         const request = index.getAll(meetingId);
         request.onsuccess = () => {
           const transcripts = request.result as StoredTranscript[];
-          // Sort by sequence ID
-          transcripts.sort((a, b) => a.sequenceId - b.sequenceId);
+          // Chronological order (recording-relative start time, then sequence id) so that
+          // live notes sit at their position among engine segments
+          const seqOf = (t: StoredTranscript) => (t.sequence_id ?? t.sequenceId ?? 0) as number;
+          const startOf = (t: StoredTranscript) => (t.chunk_start_time ?? t.audio_start_time ?? 0) as number;
+          transcripts.sort((a, b) => (startOf(a) - startOf(b)) || (seqOf(a) - seqOf(b)));
           resolve(transcripts);
         };
         request.onerror = () => reject(request.error);

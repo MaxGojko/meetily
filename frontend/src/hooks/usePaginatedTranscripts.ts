@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Transcript, MeetingMetadata, PaginatedTranscriptsResponse, TranscriptSegmentData } from "@/types";
+import { transcriptToSegment } from "@/lib/liveNotes";
 
 const DEFAULT_PAGE_SIZE = 100;
 
@@ -28,16 +29,11 @@ interface UsePaginatedTranscriptsReturn {
 }
 
 /**
- * Convert Transcript array to TranscriptSegmentData for virtualized display
+ * Convert Transcript array to TranscriptSegmentData for virtualized display.
+ * Carries kind / image_file so typed notes and picture notes render (read-only).
  */
 function convertTranscriptsToSegments(transcripts: Transcript[]): TranscriptSegmentData[] {
-    return transcripts.map(t => ({
-        id: t.id,
-        timestamp: t.audio_start_time ?? 0,
-        endTime: t.audio_end_time,
-        text: t.text,
-        confidence: t.confidence,
-    }));
+    return transcripts.map(transcriptToSegment);
 }
 
 export function usePaginatedTranscripts({

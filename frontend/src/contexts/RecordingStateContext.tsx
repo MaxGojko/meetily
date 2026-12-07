@@ -5,6 +5,7 @@ import { recordingService } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
+import { noteService, isAudioMuteState, AudioMuteState } from '@/services/noteService';
 
 /**
  * Recording state synchronized with backend
@@ -48,6 +49,14 @@ interface RecordingStateContextType extends RecordingState {
   isProcessing: boolean;
   isSaving: boolean;
   isStartingRecording: boolean;
+
+  // Audio mute (backend-synced via get_audio_mute_state + `audio-mute-changed`)
+  isMicMuted: boolean;
+  isSystemMuted: boolean;
+  /** Mute/unmute the microphone; resolves with the backend state, rejects on failure */
+  setMicrophoneMuted: (muted: boolean) => Promise<AudioMuteState>;
+  /** Mute/unmute system audio; resolves with the backend state, rejects on failure */
+  setSystemAudioMuted: (muted: boolean) => Promise<AudioMuteState>;
 }
 
 const RecordingStateContext = createContext<RecordingStateContextType | null>(null);
@@ -72,6 +81,44 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  const [muteState, setMuteState] = useState<AudioMuteState>({ microphone_muted: false, system_muted: false });
+  // Bumped on every applied mute change. A get_audio_mute_state response is applied only if
+  // nothing was applied since the request started, so a stale get can never overwrite a newer
+  // toggle result, `audio-mute-changed` event or the local reset at recording start.
+  const muteVersionRef = useRef(0);
+
+  const applyMuteState = useCallback((value: unknown) => {
+    if (!isAudioMuteState(value)) return;
+    muteVersionRef.current += 1;
+    setMuteState(prev => (prev.microphone_muted === value.microphone_muted && prev.system_muted === value.system_muted)
+      ? prev
+      : { microphone_muted: value.microphone_muted, system_muted: value.system_muted });
+  }, []);
+
+  const refreshMuteState = useCallback(async () => {
+    const versionAtRequest = muteVersionRef.current;
+    try {
+      const value = await noteService.getAudioMuteState();
+      if (muteVersionRef.current !== versionAtRequest) return; // a newer change won meanwhile
+      applyMuteState(value);
+    } catch (error) {
+      // Older backends without the command: keep the local (unmuted) state
+      console.warn('[RecordingStateContext] get_audio_mute_state failed:', error);
+    }
+  }, [applyMuteState]);
+
+  const setMicrophoneMuted = useCallback(async (muted: boolean) => {
+    const result = await noteService.setMicrophoneMuted(muted);
+    applyMuteState(result);
+    return result;
+  }, [applyMuteState]);
+
+  const setSystemAudioMuted = useCallback(async (muted: boolean) => {
+    const result = await noteService.setSystemAudioMuted(muted);
+    applyMuteState(result);
+    return result;
+  }, [applyMuteState]);
 
   // NEW: Status setter with logging
   const setStatus = useCallback((status: RecordingStatus, message?: string) => {
@@ -151,6 +198,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             status: RecordingStatus.RECORDING,  // NEW: Set status to RECORDING
           }));
           startPolling();
+          // Backend resets mute at start; reflect that immediately, then confirm
+          applyMuteState({ microphone_muted: false, system_muted: false });
+          refreshMuteState();
         });
         unsubscribers.push(unlistenStarted);
 
@@ -222,6 +272,12 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           }));
         });
         unsubscribers.push(unlistenResumed);
+
+        // Audio mute changes (toggles, tray, reset at recording start)
+        const unlistenMute = await noteService.onAudioMuteChanged((payload) => {
+          applyMuteState(payload);
+        });
+        unsubscribers.push(unlistenMute);
 
         console.log('[RecordingStateContext] Event listeners set up successfully');
       } catch (error) {
@@ -360,6 +416,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   useEffect(() => {
     console.log('[RecordingStateContext] Initial mount - syncing with backend');
     syncWithBackend();
+    refreshMuteState();
   }, []);
 
   // NEW: Computed helpers from status
@@ -370,7 +427,11 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     isProcessing: state.status === RecordingStatus.PROCESSING_TRANSCRIPTS,
     isSaving: state.status === RecordingStatus.SAVING,
     isStartingRecording: state.status === RecordingStatus.STARTING,
-  }), [state, setStatus]);
+    isMicMuted: muteState.microphone_muted,
+    isSystemMuted: muteState.system_muted,
+    setMicrophoneMuted,
+    setSystemAudioMuted,
+  }), [state, setStatus, muteState, setMicrophoneMuted, setSystemAudioMuted]);
 
   return (
     <RecordingStateContext.Provider value={contextValue}>

@@ -5,7 +5,8 @@ import type { StopOutcome } from '@/services/recordingService';
 import { invoke } from '@tauri-apps/api/core';
 import { appDataDir } from '@tauri-apps/api/path';
 import { useCallback, useEffect, useState, useRef } from 'react';
-import { Play, Pause, Square, Mic, AlertCircle, X } from 'lucide-react';
+import { Play, Pause, Square, Mic, MicOff, Volume2, VolumeX, NotebookPen, ImagePlus, AlertCircle, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { ProcessRequest, SummaryResponse } from '@/types/summary';
 import { listen } from '@tauri-apps/api/event';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -29,7 +30,16 @@ interface RecordingControlsProps {
     systemDevice: string | null;
   };
   meetingName?: string;
+  /** Add an empty text note at the current time (shown while recording) */
+  onAddNote?: () => Promise<unknown> | void;
+  /** Add a picture (or text) note from the clipboard (shown while recording) */
+  onAddPicture?: () => Promise<unknown> | void;
 }
+
+const NOTE_BUTTON_BASE = 'w-9 h-9 flex-shrink-0 flex items-center justify-center rounded-full border-2 transition-colors relative';
+const NOTE_BUTTON_IDLE = 'bg-white border-gray-300 text-gray-600 hover:border-gray-400 hover:bg-gray-50';
+const NOTE_BUTTON_DISABLED = 'bg-gray-200 border-gray-300 text-gray-400';
+const NOTE_BUTTON_MUTED = 'bg-red-50 border-red-400 text-red-600 hover:bg-red-100';
 
 export const RecordingControls: React.FC<RecordingControlsProps> = ({
   isRecording,
@@ -43,12 +53,16 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   isParentProcessing,
   selectedDevices,
   meetingName,
+  onAddNote,
+  onAddPicture,
 }) => {
   // Use global recording state context for pause state (syncs with tray operations)
   const recordingState = useRecordingState();
   const isPaused = recordingState.isPaused;
   const isGloballyStopping = recordingState.isStopping;
   const isStartingRecording = recordingState.isStartingRecording;
+  const isMicMuted = !!recordingState.isMicMuted;
+  const isSystemMuted = !!recordingState.isSystemMuted;
 
   const [showPlayback, setShowPlayback] = useState(false);
   const [recordingPath, setRecordingPath] = useState<string | null>(null);
@@ -63,6 +77,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const [isValidatingModel, setIsValidatingModel] = useState(false);
   const [speechDetected, setSpeechDetected] = useState(false);
   const [deviceError, setDeviceError] = useState<{ title: string, message: string } | null>(null);
+  const [isTogglingMic, setIsTogglingMic] = useState(false);
+  const [isTogglingSystem, setIsTogglingSystem] = useState(false);
+  const [isAddingNote, setIsAddingNote] = useState(false);
+  const [isAddingPicture, setIsAddingPicture] = useState(false);
 
   const currentTime = 0;
   const duration = 0;
@@ -249,6 +267,53 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       // Cleanup on unmount if needed
     };
   }, []);
+
+  // Mute toggles: the context applies the returned state; the audio-mute-changed event confirms it
+  const handleToggleMic = useCallback(async () => {
+    if (!isRecording || isTogglingMic || !recordingState.setMicrophoneMuted) return;
+    setIsTogglingMic(true);
+    try {
+      await recordingState.setMicrophoneMuted(!isMicMuted);
+    } catch (error) {
+      console.error('Failed to toggle microphone mute:', error);
+      toast.error(isMicMuted ? 'Could not unmute the microphone' : 'Could not mute the microphone');
+    } finally {
+      setIsTogglingMic(false);
+    }
+  }, [isRecording, isTogglingMic, isMicMuted, recordingState.setMicrophoneMuted]);
+
+  const handleToggleSystem = useCallback(async () => {
+    if (!isRecording || isTogglingSystem || !recordingState.setSystemAudioMuted) return;
+    setIsTogglingSystem(true);
+    try {
+      await recordingState.setSystemAudioMuted(!isSystemMuted);
+    } catch (error) {
+      console.error('Failed to toggle system audio mute:', error);
+      toast.error(isSystemMuted ? 'Could not unmute system audio' : 'Could not mute system audio');
+    } finally {
+      setIsTogglingSystem(false);
+    }
+  }, [isRecording, isTogglingSystem, isSystemMuted, recordingState.setSystemAudioMuted]);
+
+  const handleAddNote = useCallback(async () => {
+    if (!isRecording || isAddingNote || !onAddNote) return;
+    setIsAddingNote(true);
+    try {
+      await onAddNote();
+    } finally {
+      setIsAddingNote(false);
+    }
+  }, [isRecording, isAddingNote, onAddNote]);
+
+  const handleAddPicture = useCallback(async () => {
+    if (!isRecording || isAddingPicture || !onAddPicture) return;
+    setIsAddingPicture(true);
+    try {
+      await onAddPicture();
+    } finally {
+      setIsAddingPicture(false);
+    }
+  }, [isRecording, isAddingPicture, onAddPicture]);
 
   useEffect(() => {
     console.log('Setting up recording event listeners');
@@ -465,10 +530,104 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                           <p>Stop recording</p>
                         </TooltipContent>
                       </Tooltip>
+
+                      {/* Live-note controls: mute toggles + add note / picture */}
+                      <div className="w-px h-6 bg-gray-200 flex-shrink-0" aria-hidden="true" />
+                      <div className="flex items-center gap-1" role="group" aria-label="Audio and notes">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                Analytics.trackButtonClick(isMicMuted ? 'unmute_microphone' : 'mute_microphone', 'recording_controls');
+                                handleToggleMic();
+                              }}
+                              disabled={isStopping || isGloballyStopping || isTogglingMic}
+                              aria-label={isMicMuted ? 'Unmute microphone' : 'Mute microphone'}
+                              aria-pressed={isMicMuted}
+                              className={`${NOTE_BUTTON_BASE} ${isStopping || isGloballyStopping
+                                ? NOTE_BUTTON_DISABLED
+                                : isMicMuted ? NOTE_BUTTON_MUTED : NOTE_BUTTON_IDLE}`}
+                            >
+                              {isMicMuted ? <MicOff size={16} /> : <Mic size={16} />}
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            <p>{isMicMuted ? 'Microphone muted – click to unmute' : 'Mute microphone'}</p>
+                          </TooltipContent>
+                        </Tooltip>
+
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                Analytics.trackButtonClick(isSystemMuted ? 'unmute_system_audio' : 'mute_system_audio', 'recording_controls');
+                                handleToggleSystem();
+                              }}
+                              disabled={isStopping || isGloballyStopping || isTogglingSystem}
+                              aria-label={isSystemMuted ? 'Unmute system audio' : 'Mute system audio'}
+                              aria-pressed={isSystemMuted}
+                              className={`${NOTE_BUTTON_BASE} ${isStopping || isGloballyStopping
+                                ? NOTE_BUTTON_DISABLED
+                                : isSystemMuted ? NOTE_BUTTON_MUTED : NOTE_BUTTON_IDLE}`}
+                            >
+                              {isSystemMuted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            <p>{isSystemMuted ? 'System audio muted – click to unmute' : 'Mute system audio'}</p>
+                          </TooltipContent>
+                        </Tooltip>
+
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                Analytics.trackButtonClick('add_note', 'recording_controls');
+                                handleAddNote();
+                              }}
+                              disabled={!onAddNote || isStopping || isGloballyStopping || isAddingNote}
+                              aria-label="Add note"
+                              className={`${NOTE_BUTTON_BASE} ${!onAddNote || isStopping || isGloballyStopping || isAddingNote
+                                ? NOTE_BUTTON_DISABLED
+                                : NOTE_BUTTON_IDLE}`}
+                            >
+                              <NotebookPen size={16} />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            <p>Add note</p>
+                          </TooltipContent>
+                        </Tooltip>
+
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                Analytics.trackButtonClick('add_picture_note', 'recording_controls');
+                                handleAddPicture();
+                              }}
+                              disabled={!onAddPicture || isStopping || isGloballyStopping || isAddingPicture}
+                              aria-label="Add picture from clipboard"
+                              className={`${NOTE_BUTTON_BASE} ${!onAddPicture || isStopping || isGloballyStopping || isAddingPicture
+                                ? NOTE_BUTTON_DISABLED
+                                : NOTE_BUTTON_IDLE}`}
+                            >
+                              <ImagePlus size={16} />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            <p>Add picture from clipboard</p>
+                          </TooltipContent>
+                        </Tooltip>
+                      </div>
                     </>
                   )}
 
-                  <div className="flex items-center space-x-1 mx-4">
+                  <div className={`flex items-center space-x-1 ${isRecording ? 'mx-2' : 'mx-4'}`}>
                     {barHeights.map((height, index) => (
                       <div
                         key={index}

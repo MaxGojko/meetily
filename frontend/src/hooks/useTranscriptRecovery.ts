@@ -10,6 +10,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
 import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
+import { sortStoredTranscripts, storedTranscriptsForSave } from '@/lib/recoveryTranscripts';
 import { toast } from 'sonner';
 
 interface AudioRecoveryStatus {
@@ -95,9 +96,9 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
     try {
       const transcripts = await indexedDBService.getTranscripts(meetingId);
-      // Sort by sequence ID
-      transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
-      return transcripts;
+      // Chronological order (recording time, then sequence id): typed notes and pictures
+      // have their own sequence ids, so sorting by sequence id alone would misplace them
+      return sortStoredTranscripts(transcripts);
     } catch (error) {
       console.error('Failed to load meeting transcripts:', error);
       return [];
@@ -162,18 +163,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       }
 
       // 5. Convert StoredTranscripts to the format expected by storageService
-      const formattedTranscripts = transcripts.map((t, index) => ({
-        id: t.id?.toString() || `${Date.now()}-${index}`,
-        text: t.text,
-        timestamp: t.timestamp,
-        sequence_id: t.sequenceId || index,
-        chunk_start_time: (t as any).chunk_start_time,
-        is_partial: (t as any).is_partial || false,
-        confidence: t.confidence,
-        audio_start_time: (t as any).audio_start_time,
-        audio_end_time: (t as any).audio_end_time,
-        duration: (t as any).duration,
-      }));
+      // (keeps edited text, kind and image_file; chronological order)
+      const formattedTranscripts = storedTranscriptsForSave(transcripts);
 
       // 6. Save to backend database using existing save utilities
       const saveResponse = await storageService.saveMeeting(

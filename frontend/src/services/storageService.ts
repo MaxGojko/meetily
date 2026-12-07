@@ -7,6 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { Transcript } from '@/types';
+import { prepareTranscriptsForSave } from '@/lib/liveNotes';
 
 export interface SaveMeetingRequest {
   meetingTitle: string;
@@ -32,7 +33,9 @@ export class StorageService {
   /**
    * Save meeting transcript to SQLite database
    * @param meetingTitle - Title of the meeting
-   * @param transcripts - Array of transcript segments
+   * @param transcripts - Array of transcript segments (all kinds). Each item is sent with
+   *   explicit `kind` / `image_file` (and `edited` for user-edited rows); blank `note`
+   *   rows are dropped.
    * @param folderPath - Optional folder path for audio file
    * @returns Promise with { meeting_id: string }
    */
@@ -43,7 +46,7 @@ export class StorageService {
   ): Promise<SaveMeetingResponse> {
     return invoke<SaveMeetingResponse>('api_save_transcript', {
       meetingTitle,
-      transcripts,
+      transcripts: prepareTranscriptsForSave(transcripts),
       folderPath,
     });
   }

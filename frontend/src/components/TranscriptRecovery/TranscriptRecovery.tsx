@@ -21,6 +21,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
 import { cn } from '@/lib/utils';
+import { recoveryPreviewText } from '@/lib/recoveryTranscripts';
 
 interface TranscriptRecoveryProps {
   isOpen: boolean;
@@ -238,7 +239,7 @@ export function TranscriptRecovery({
                           return (
                             <div key={index} className="text-sm">
                               <span className="text-muted-foreground">[{getTimestamp()}]</span>{' '}
-                              <span>{transcript.text}</span>
+                              <span>{recoveryPreviewText(transcript)}</span>
                             </div>
                           );
                         })}

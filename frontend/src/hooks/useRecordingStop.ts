@@ -8,6 +8,7 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
+import { commitOpenInlineEditor, computeMeetingStats, prepareTranscriptsForSave, transcriptTextsForAnalysis } from '@/lib/liveNotes';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -237,8 +238,13 @@ export function useRecordingStop(
 
         setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
 
-        // Get fresh transcript state (ALL transcripts including late ones)
-        const freshTranscripts = [...transcriptsRef.current];
+        // Rows stay editable until SAVING: commit an inline editor that is still open, so
+        // text typed there is part of the snapshot below.
+        await commitOpenInlineEditor();
+
+        // Get fresh transcript state (ALL transcripts including late ones and live notes).
+        // Blank text notes are dropped here so counts/toasts match what gets saved.
+        const freshTranscripts = prepareTranscriptsForSave(transcriptsRef.current);
 
         // Get folder_path and meeting_name from recording-stopped event
         const folderPath = sessionStorage.getItem('last_recording_folder_path');
@@ -279,7 +285,7 @@ export function useRecordingStop(
             try {
               await detectAndCacheSummaryLanguage(
                 meetingId,
-                freshTranscripts.map(t => t.text)
+                transcriptTextsForAnalysis(freshTranscripts)
               );
             } catch (error) {
               console.warn('Failed to detect summary language for new meeting:', error);
@@ -346,21 +352,13 @@ export function useRecordingStop(
           }, 2000);
           // Track meeting completion analytics
           try {
-            // Calculate meeting duration from transcript timestamps
-            let durationSeconds = 0;
-            if (freshTranscripts.length > 0 && freshTranscripts[0].audio_start_time !== undefined) {
-              // Use audio_end_time of last transcript if available
-              const lastTranscript = freshTranscripts[freshTranscripts.length - 1];
-              durationSeconds = lastTranscript.audio_end_time || lastTranscript.audio_start_time || 0;
-            }
-
-            // Calculate word count
-            const transcriptWordCount = freshTranscripts
-              .map(t => t.text.split(/\s+/).length)
-              .reduce((a, b) => a + b, 0);
-
-            // Calculate words per minute
-            const wordsPerMinute = durationSeconds > 0 ? transcriptWordCount / (durationSeconds / 60) : 0;
+            // Duration (latest end time), word count and WPM; ignores uncaptioned
+            // picture notes and is safe for zero-duration notes
+            const {
+              durationSeconds,
+              wordCount: transcriptWordCount,
+              wordsPerMinute,
+            } = computeMeetingStats(freshTranscripts);
 
             // Get meetings count today
             const meetingsToday = await Analytics.getMeetingsCountToday();

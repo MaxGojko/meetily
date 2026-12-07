@@ -23,6 +23,9 @@ export function useTranscriptStreaming(
   const [streamingSegment, setStreamingSegment] = useState<StreamingSegment | null>(null);
   const lastSegmentIdRef = useRef<string | null>(null);
   const streamingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  // Ids present in the previous render: a segment that becomes "latest" only because
+  // a newer one was deleted must not replay the typewriter effect
+  const knownIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!isRecording || !enableStreaming || segments.length === 0) {
@@ -33,13 +36,27 @@ export function useTranscriptStreaming(
       }
       setStreamingSegment(null);
       lastSegmentIdRef.current = null;
+      knownIdsRef.current = new Set(segments.map(s => s.id));
       return;
     }
 
     const latestSegment = segments[segments.length - 1];
+    const previouslyKnown = knownIdsRef.current;
+    knownIdsRef.current = new Set(segments.map(s => s.id));
+    const isNewlyArrived = !previouslyKnown.has(latestSegment.id);
+    // Only engine output streams in; user notes/pictures appear at once
+    const isEngineSegment = (latestSegment.kind ?? 'transcript') === 'transcript';
 
     // Check if this is a new segment
-    if (latestSegment.id !== lastSegmentIdRef.current) {
+    if (latestSegment.id !== lastSegmentIdRef.current && (!isNewlyArrived || !isEngineSegment)) {
+      // Latest row changed without new engine text (delete, note added): stop any animation
+      lastSegmentIdRef.current = latestSegment.id;
+      if (streamingIntervalRef.current) {
+        clearInterval(streamingIntervalRef.current);
+        streamingIntervalRef.current = null;
+      }
+      setStreamingSegment(null);
+    } else if (latestSegment.id !== lastSegmentIdRef.current) {
       lastSegmentIdRef.current = latestSegment.id;
 
       // Clear any existing streaming interval
@@ -110,14 +127,19 @@ export function useTranscriptStreaming(
    * Get the display text for a segment, with streaming effect if applicable
    */
   const getDisplayText = (segment: TranscriptSegmentData): string => {
-    if (streamingSegment && segment.id === streamingSegment.id) {
+    // Only while the text is unchanged: once the user edits the row, show the edit
+    if (streamingSegment && segment.id === streamingSegment.id && segment.text === streamingSegment.fullText) {
       return streamingSegment.visibleText;
     }
     return segment.text;
   };
 
+  // A streaming row whose text was edited is no longer "streaming"
+  const isStillStreaming = !!streamingSegment
+    && segments.some(s => s.id === streamingSegment.id && s.text === streamingSegment.fullText);
+
   return {
-    streamingSegmentId: streamingSegment?.id ?? null,
+    streamingSegmentId: isStillStreaming ? streamingSegment!.id : null,
     getDisplayText,
   };
 }

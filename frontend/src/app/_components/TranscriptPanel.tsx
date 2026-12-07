@@ -9,7 +9,8 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
+import { transcriptToSegment } from '@/lib/liveNotes';
 
 /**
  * TranscriptPanel Component
@@ -31,23 +32,31 @@ export function TranscriptPanel({
   showModal
 }: TranscriptPanelProps) {
   // Contexts
-  const { transcripts, transcriptContainerRef, copyTranscript } = useTranscripts();
+  const {
+    transcripts,
+    transcriptContainerRef,
+    copyTranscript,
+    updateTranscriptText,
+    deleteTranscript,
+    pendingEditId,
+    clearPendingEdit,
+    setTranscriptEditing,
+  } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
-  const { isRecording, isPaused } = useRecordingState();
+  const { isRecording, isPaused, isSaving } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
 
   // Convert transcripts to segments for virtualized view
-  const segments = useMemo(() =>
-    transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-    })),
-    [transcripts]
-  );
+  const segments = useMemo(() => transcripts.map(transcriptToSegment), [transcripts]);
+
+  // Live notes can be edited/deleted while recording (incl. paused) and while the stop
+  // flow is still waiting for transcription; the snapshot is taken when saving starts.
+  const isEditable = (isRecording || isStopping || isProcessingStop) && !isSaving;
+
+  const handleEditingChange = useCallback((id: string | null) => {
+    setTranscriptEditing(id !== null);
+  }, [setTranscriptEditing]);
 
   return (
     <div ref={transcriptContainerRef} className="w-full border-r border-gray-200 bg-white flex flex-col overflow-y-auto">
@@ -113,6 +122,12 @@ export function TranscriptPanel({
               isStopping={isStopping}
               enableStreaming={isRecording}
               showConfidence={true}
+              editable={isEditable}
+              onEditSegment={updateTranscriptText}
+              onDeleteSegment={deleteTranscript}
+              editRequestId={pendingEditId}
+              onEditRequestHandled={clearPendingEdit}
+              onEditingChange={handleEditingChange}
             />
           </div>
         </div>

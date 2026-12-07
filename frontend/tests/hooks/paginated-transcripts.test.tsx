@@ -156,3 +156,25 @@ describe('paginated transcript request ownership', () => {
     expect(requests).toHaveLength(1);
   });
 });
+
+describe('paginated transcript segments with live notes', () => {
+  test('carries kind and image file so notes and pictures render', async () => {
+    await show('N');
+    await resolve(request('metadata', 'N'), metadata('N'));
+    await resolve(request('transcripts', 'N'), {
+      transcripts: [
+        { id: 'a', text: 'hello', timestamp: '00:00', audio_start_time: 0, audio_end_time: 2, kind: 'transcript' },
+        { id: 'b', text: 'typed', timestamp: '00:00', audio_start_time: 3, audio_end_time: 3, duration: 0, kind: 'note' },
+        { id: 'c', text: '', timestamp: '00:00', audio_start_time: 4, audio_end_time: 4, duration: 0, kind: 'image', image_file: 'abc.png' },
+      ],
+      total_count: 3, has_more: false,
+    } satisfies PaginatedTranscriptsResponse);
+    expect(state.segments.map(s => [s.id, s.kind, s.imageFile ?? null, s.text])).toEqual([
+      ['a', 'transcript', null, 'hello'],
+      ['b', 'note', null, 'typed'],
+      ['c', 'image', 'abc.png', ''],
+    ]);
+    expect(state.segments[1].timestamp).toBe(3);
+    expect(state.segments[1].endTime).toBe(3);
+  });
+});

@@ -1,12 +1,24 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, ReactNode, MutableRefObject } from 'react';
-import { Transcript, TranscriptUpdate } from '@/types';
+import { LiveNote, Transcript, TranscriptUpdate } from '@/types';
 import { toast } from 'sonner';
 import { useRecordingState } from './RecordingStateContext';
 import { transcriptService } from '@/services/transcriptService';
 import { recordingService } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
+import { noteService, parseNoteError } from '@/services/noteService';
+import {
+  compareTranscripts,
+  filterTombstoned,
+  formatTranscriptForCopy,
+  historySegmentToTranscript,
+  liveNoteToTranscript,
+  mergeTranscripts,
+  removeTranscriptFromList,
+  sortTranscripts,
+  updateTranscriptTextInList,
+} from '@/lib/liveNotes';
 
 interface TranscriptContextType {
   transcripts: Transcript[];
@@ -20,12 +32,28 @@ interface TranscriptContextType {
   clearTranscripts: () => void;
   currentMeetingId: string | null;
   markMeetingAsSaved: () => Promise<void>;
+
+  // Live notes
+  /** Replace a row's text (marks it edited; mirrored to backend + IndexedDB, fire-and-forget) */
+  updateTranscriptText: (id: string, text: string) => void;
+  /** Remove a row; its sequence_id is tombstoned so engine updates cannot resurrect it */
+  deleteTranscript: (id: string) => void;
+  /** Create an empty text note at the current recording time; returns its id (editor opens via pendingEditId) */
+  addTextNote: () => Promise<string | null>;
+  /** Create a picture note from the clipboard (or a text note if the clipboard holds text) */
+  addClipboardNote: () => Promise<Transcript | null>;
+  /** Row id whose inline editor should be opened (set by addTextNote) */
+  pendingEditId: string | null;
+  /** Acknowledge pendingEditId once the editor has been opened */
+  clearPendingEdit: () => void;
+  /** The list reports whether an inline editor is open (suppresses container auto-scroll) */
+  setTranscriptEditing: (editing: boolean) => void;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
 
 export function TranscriptProvider({ children }: { children: ReactNode }) {
-  const [transcripts, setTranscripts] = useState<Transcript[]>([]);
+  const [transcripts, setTranscriptsState] = useState<Transcript[]>([]);
   const [meetingTitle, setMeetingTitle] = useState('+ New Call');
   const [currentMeetingId, setCurrentMeetingId] = useState<string | null>(null);
 
@@ -37,11 +65,25 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const isUserAtBottomRef = useRef<boolean>(true);
   const transcriptContainerRef = useRef<HTMLDivElement>(null);
   const finalFlushRef = useRef<(() => void) | null>(null);
+  // sequence_ids deleted by the user in this recording (never re-added)
+  const tombstonesRef = useRef<Set<number>>(new Set());
+  // True while an inline editor is open in the list
+  const isEditingRef = useRef<boolean>(false);
+  const [pendingEditId, setPendingEditId] = useState<string | null>(null);
+  // Latest meeting id for async callbacks
+  const currentMeetingIdRef = useRef<string | null>(currentMeetingId);
+  currentMeetingIdRef.current = currentMeetingId;
 
-  // Keep ref updated with current transcripts
-  useEffect(() => {
-    transcriptsRef.current = transcripts;
-  }, [transcripts]);
+  // All writes go through this wrapper, which computes the next list from the ref and
+  // updates the ref synchronously: readers of `transcriptsRef` (e.g. the save snapshot at
+  // stop, taken right after the open editor committed) always see the latest rows, without
+  // waiting for a render/effect.
+  const setTranscripts = useCallback((update: Transcript[] | ((prev: Transcript[]) => Transcript[])) => {
+    const next = typeof update === 'function' ? update(transcriptsRef.current) : update;
+    if (next === transcriptsRef.current) return;
+    transcriptsRef.current = next;
+    setTranscriptsState(next);
+  }, []);
 
   // Smart auto-scroll: Track user scroll position
   useEffect(() => {
@@ -63,13 +105,14 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   // Auto-scroll when transcripts change (only if user is at bottom)
   useEffect(() => {
-    // Only auto-scroll if user was at the bottom before new content
-    if (isUserAtBottomRef.current && transcriptContainerRef.current) {
+    // Only auto-scroll if user was at the bottom before new content.
+    // Never move the viewport while an inline editor is open (edits also change `transcripts`).
+    if (isUserAtBottomRef.current && !isEditingRef.current && transcriptContainerRef.current) {
       // Wait for Framer Motion animation to complete (150ms) before scrolling
       // This ensures scrollHeight includes the full rendered height of the new transcript
       const scrollTimeout = setTimeout(() => {
         const container = transcriptContainerRef.current;
-        if (container) {
+        if (container && !isEditingRef.current) {
           container.scrollTo({
             top: container.scrollHeight,
             behavior: 'smooth'
@@ -97,6 +140,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             // Generate unique meeting ID
             const meetingId = `meeting-${Date.now()}`;
             setCurrentMeetingId(meetingId);
+            // New recording: forget deletions/pending edits of the previous one
+            tombstonesRef.current = new Set();
+            setPendingEditId(null);
 
             // Store in sessionStorage as fallback for markMeetingAsSaved
             sessionStorage.setItem('indexeddb_current_meeting_id', meetingId);
@@ -227,49 +273,18 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // Sort both stale and recent transcripts by chunk_start_time, then by sequence_id
-      const sortTranscripts = (transcripts: Transcript[]) => {
-        return transcripts.sort((a, b) => {
-          const chunkTimeDiff = (a.chunk_start_time || 0) - (b.chunk_start_time || 0);
-          if (chunkTimeDiff !== 0) return chunkTimeDiff;
-          return (a.sequence_id || 0) - (b.sequence_id || 0);
-        });
-      };
-
-      const sortedStaleTranscripts = sortTranscripts(staleTranscripts);
-      const sortedRecentTranscripts = sortTranscripts(recentTranscripts);
-      const sortedForceFlushTranscripts = sortTranscripts(forceFlushTranscripts);
+      // Sort both stale and recent transcripts by start time, then by sequence_id
+      const sortedStaleTranscripts = staleTranscripts.sort(compareTranscripts);
+      const sortedRecentTranscripts = recentTranscripts.sort(compareTranscripts);
+      const sortedForceFlushTranscripts = forceFlushTranscripts.sort(compareTranscripts);
 
       const allNewTranscripts = [...sortedTranscripts, ...sortedRecentTranscripts, ...sortedStaleTranscripts, ...sortedForceFlushTranscripts];
 
       if (allNewTranscripts.length > 0) {
-        setTranscripts(prev => {
-          // Create a set of existing sequence_ids for deduplication
-          const existingSequenceIds = new Set(prev.map(t => t.sequence_id).filter(id => id !== undefined));
-
-          // Filter out any new transcripts that already exist
-          const uniqueNewTranscripts = allNewTranscripts.filter(transcript =>
-            transcript.sequence_id !== undefined && !existingSequenceIds.has(transcript.sequence_id)
-          );
-
-          // Only combine if we have unique new transcripts
-          if (uniqueNewTranscripts.length === 0) {
-            console.log('No unique transcripts to add - all were duplicates');
-            return prev; // No new unique transcripts to add
-          }
-
-          console.log(`Adding ${uniqueNewTranscripts.length} unique transcripts out of ${allNewTranscripts.length} received`);
-
-          // Merge with existing transcripts, maintaining chronological order
-          const combined = [...prev, ...uniqueNewTranscripts];
-
-          // Sort by chunk_start_time first, then by sequence_id
-          return combined.sort((a, b) => {
-            const chunkTimeDiff = (a.chunk_start_time || 0) - (b.chunk_start_time || 0);
-            if (chunkTimeDiff !== 0) return chunkTimeDiff;
-            return (a.sequence_id || 0) - (b.sequence_id || 0);
-          });
-        });
+        // mergeTranscripts: drops tombstoned (user-deleted) sequence_ids, keeps the EXISTING
+        // row for duplicate sequence_ids (so user edits are never overwritten by a later
+        // engine update), then sorts chronologically together with notes.
+        setTranscripts(prev => mergeTranscripts(prev, allNewTranscripts, tombstonesRef.current));
 
         // Log the processing summary
         const logMessage = forceFlush
@@ -296,6 +311,12 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             buffer_size_before: transcriptBuffer.size
           });
 
+          // Ignore segments the user already deleted
+          if (tombstonesRef.current.has(update.sequence_id)) {
+            console.log('🚫 MAIN LISTENER: sequence_id was deleted by the user, skipping:', update.sequence_id);
+            return;
+          }
+
           // Check for duplicate sequence_id before processing
           if (transcriptBuffer.has(update.sequence_id)) {
             console.log('🚫 MAIN LISTENER: Duplicate sequence_id, skipping buffer:', update.sequence_id);
@@ -315,6 +336,8 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             audio_start_time: update.audio_start_time,
             audio_end_time: update.audio_end_time,
             duration: update.duration,
+            ...(update.kind === 'note' || update.kind === 'image' ? { kind: update.kind } : {}),
+            ...(update.image_file ? { image_file: update.image_file } : {}),
           };
 
           // Add to buffer
@@ -371,21 +394,17 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           const history = await transcriptService.getTranscriptHistory();
           console.log(`[Reload Sync] Retrieved ${history.length} transcript segments from backend`);
 
-          // Convert backend format to frontend Transcript format
-          const formattedTranscripts: Transcript[] = history.map((segment: any) => ({
-            id: segment.id,
-            text: segment.text,
-            timestamp: segment.display_time, // Use display_time for UI
-            sequence_id: segment.sequence_id,
-            chunk_start_time: segment.audio_start_time,
-            is_partial: false, // History segments are always final
-            confidence: segment.confidence,
-            audio_start_time: segment.audio_start_time,
-            audio_end_time: segment.audio_end_time,
-            duration: segment.duration,
-          }));
+          // Convert backend format to frontend Transcript format (incl. note kind / image file),
+          // drop anything the user deleted, and order chronologically
+          const formattedTranscripts: Transcript[] = sortTranscripts(
+            filterTombstoned(history.map(historySegmentToTranscript), tombstonesRef.current)
+          );
 
-          setTranscripts(formattedTranscripts);
+          // Merge rather than overwrite: anything that arrived meanwhile (edited rows,
+          // notes) wins over the history copy with the same sequence_id
+          setTranscripts(prev => prev.length === 0
+            ? formattedTranscripts
+            : mergeTranscripts(prev, formattedTranscripts, tombstonesRef.current));
           console.log('[Reload Sync] ✅ Transcript history synced successfully');
 
           // Fetch meeting name from backend
@@ -438,9 +457,13 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         return prev;
       }
 
-      // Add new transcript and sort by sequence_id to maintain order
+      if (newTranscript.sequence_id !== undefined && tombstonesRef.current.has(newTranscript.sequence_id)) {
+        return prev;
+      }
+
+      // Add new transcript and keep chronological order (same order as the main listener)
       const updated = [...prev, newTranscript];
-      const sorted = updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0));
+      const sorted = updated.sort(compareTranscripts);
 
       console.log('✅ Added new transcript. New count:', sorted.length);
       console.log('📝 Latest transcript:', {
@@ -455,18 +478,8 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   // Copy transcript to clipboard with recording-relative timestamps
   const copyTranscript = useCallback(() => {
-    // Format timestamps as recording-relative [MM:SS] instead of wall-clock time
-    const formatTime = (seconds: number | undefined): string => {
-      if (seconds === undefined) return '[--:--]';
-      const totalSecs = Math.floor(seconds);
-      const mins = Math.floor(totalSecs / 60);
-      const secs = totalSecs % 60;
-      return `[${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
-    };
-
-    const fullTranscript = transcripts
-      .map(t => `${formatTime(t.audio_start_time)} ${t.text}`)
-      .join('\n');
+    // Recording-relative [MM:SS]; notes as "[Note] text", pictures as "[Image] caption"
+    const fullTranscript = formatTranscriptForCopy(transcripts);
     navigator.clipboard.writeText(fullTranscript);
 
     toast.success("Transcript copied to clipboard");
@@ -483,6 +496,8 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   // Clear transcripts (used when starting new recording)
   const clearTranscripts = useCallback(() => {
     setTranscripts([]);
+    tombstonesRef.current = new Set();
+    setPendingEditId(null);
     // Don't clear currentMeetingId here - it will be set by recording-started event
   }, []);
 
@@ -509,6 +524,111 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     }
   }, [currentMeetingId]);
 
+  // ---------------------------------------------------------------------------
+  // Live notes: edit / delete / add. Frontend state is authoritative for the final
+  // save; backend + IndexedDB mirrors are fire-and-forget (warn, never roll back).
+  // ---------------------------------------------------------------------------
+
+  const updateTranscriptText = useCallback((id: string, text: string) => {
+    const target = transcriptsRef.current.find(t => t.id === id);
+    setTranscripts(prev => updateTranscriptTextInList(prev, id, text));
+    if (!target || target.sequence_id === undefined) return;
+    const sequenceId = target.sequence_id;
+
+    noteService.updateNoteText(sequenceId, text)
+      .catch(err => console.warn('[Live notes] note_update_text failed (UI keeps the edit):', err));
+
+    const meetingId = currentMeetingIdRef.current;
+    if (meetingId) {
+      indexedDBService.updateTranscriptText(meetingId, sequenceId, text)
+        .catch(err => console.warn('[Live notes] IndexedDB update failed:', err));
+    }
+  }, []);
+
+  const deleteTranscript = useCallback((id: string) => {
+    const target = transcriptsRef.current.find(t => t.id === id);
+    if (target?.sequence_id !== undefined) {
+      tombstonesRef.current.add(target.sequence_id);
+    }
+    setTranscripts(prev => removeTranscriptFromList(prev, id));
+    setPendingEditId(prev => (prev === id ? null : prev));
+    if (!target || target.sequence_id === undefined) return;
+    const sequenceId = target.sequence_id;
+
+    noteService.deleteNote(sequenceId, target.kind === 'image' ? target.image_file ?? null : null)
+      .catch(err => console.warn('[Live notes] note_delete failed (UI keeps the delete):', err));
+
+    const meetingId = currentMeetingIdRef.current;
+    if (meetingId) {
+      indexedDBService.deleteTranscriptBySequence(meetingId, sequenceId)
+        .catch(err => console.warn('[Live notes] IndexedDB delete failed:', err));
+    }
+  }, []);
+
+  const insertLiveNote = useCallback((note: LiveNote): Transcript => {
+    const row = liveNoteToTranscript(note);
+    // A re-used id would be invisible behind the dedup rule; tombstones are only for
+    // engine/notes the user deleted, so make sure a fresh note is never blocked.
+    if (row.sequence_id !== undefined) tombstonesRef.current.delete(row.sequence_id);
+    setTranscripts(prev => mergeTranscripts(prev, [row], tombstonesRef.current));
+
+    const meetingId = currentMeetingIdRef.current;
+    if (meetingId) {
+      indexedDBService.saveTranscript(meetingId, note)
+        .catch(err => console.warn('[Live notes] IndexedDB save failed:', err));
+    }
+    return row;
+  }, []);
+
+  const showNoteError = useCallback((error: unknown, fallbackTitle: string) => {
+    const { code, detail } = parseNoteError(error);
+    switch (code) {
+      case 'not_recording':
+        toast.error('Notes can only be added while recording');
+        break;
+      case 'clipboard_empty':
+        toast.info('Nothing to paste', {
+          description: 'Copy a picture or some text first, then try again.',
+        });
+        break;
+      case 'clipboard_unavailable':
+        toast.error('Could not read the clipboard', detail ? { description: detail } : undefined);
+        break;
+      default:
+        toast.error(fallbackTitle, detail ? { description: detail } : undefined);
+    }
+  }, []);
+
+  const addTextNote = useCallback(async (): Promise<string | null> => {
+    try {
+      const note = await noteService.addTextNote('');
+      const row = insertLiveNote(note);
+      setPendingEditId(row.id);
+      return row.id;
+    } catch (error) {
+      console.warn('[Live notes] note_add_text failed:', error);
+      showNoteError(error, 'Could not add note');
+      return null;
+    }
+  }, [insertLiveNote, showNoteError]);
+
+  const addClipboardNote = useCallback(async (): Promise<Transcript | null> => {
+    try {
+      const note = await noteService.addNoteFromClipboard();
+      return insertLiveNote(note);
+    } catch (error) {
+      console.warn('[Live notes] note_add_from_clipboard failed:', error);
+      showNoteError(error, 'Could not add picture');
+      return null;
+    }
+  }, [insertLiveNote, showNoteError]);
+
+  const clearPendingEdit = useCallback(() => setPendingEditId(null), []);
+
+  const setTranscriptEditing = useCallback((editing: boolean) => {
+    isEditingRef.current = editing;
+  }, []);
+
   const value: TranscriptContextType = {
     transcripts,
     transcriptsRef,
@@ -521,6 +641,13 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     clearTranscripts,
     currentMeetingId,
     markMeetingAsSaved,
+    updateTranscriptText,
+    deleteTranscript,
+    addTextNote,
+    addClipboardNote,
+    pendingEditId,
+    clearPendingEdit,
+    setTranscriptEditing,
   };
 
   return (

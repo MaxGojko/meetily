@@ -16,7 +16,14 @@ export interface Transcript {
   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
+  // Live notes: absent kind means 'transcript' (engine output)
+  kind?: TranscriptKind;
+  image_file?: string | null; // Bare file name under <app_data_dir>/note_images (kind 'image')
+  edited?: boolean;           // User edited this row's text: shown verbatim (persisted as `edited`)
 }
+
+/** Row kind of the transcript list. Absent/undefined is treated as 'transcript'. */
+export type TranscriptKind = 'transcript' | 'note' | 'image';
 
 export interface TranscriptUpdate {
   text: string;
@@ -30,6 +37,19 @@ export interface TranscriptUpdate {
   audio_start_time: number; // Seconds from recording start
   audio_end_time: number;   // Seconds from recording start
   duration: number;          // Segment duration in seconds
+  // Live notes (only present on LiveNote payloads returned by note_* commands)
+  kind?: TranscriptKind;
+  image_file?: string | null;
+}
+
+/**
+ * Note returned by `note_add_text` / `note_add_from_clipboard`.
+ * Superset of the `transcript-update` payload (see LIVE_NOTES_PLAN.md).
+ */
+export interface LiveNote extends TranscriptUpdate {
+  id: string; // "note-<uuid>"
+  kind: 'note' | 'image';
+  image_file?: string | null;
 }
 
 export interface Block {
@@ -141,4 +161,12 @@ export interface TranscriptSegmentData {
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
+  /** Row kind; absent means 'transcript' */
+  kind?: TranscriptKind;
+  /** Image file name for kind 'image' */
+  imageFile?: string | null;
+  /** sequence_id of the underlying transcript row */
+  sequenceId?: number;
+  /** User edited the text: display verbatim (no filler-word cleanup) */
+  edited?: boolean;
 }
